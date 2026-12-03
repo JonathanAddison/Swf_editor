@@ -1,5 +1,8 @@
 name: Build APK
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -14,35 +17,349 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
 
-      - name: Fetch FFDec core only
-        run: |
-          set -euo pipefail
-          mkdir -p app/libs
-          rm -f app/libs/*.jar
-          curl -sL https://api.github.com/repos/jindrapetrik/jpexs-decompiler/releases/latest -o rel.json
-          URL=$(jq -r '[.assets[] | select(.name|endswith(".zip"))][0].browser_download_url' rel.json)
-          echo "asset: $URL"
-          curl -sL "$URL" -o ffdec.zip
-          echo "--- همه jarهای موجود در زیپ ---"
-          unzip -l ffdec.zip | grep -E '\.jar$' || true
-          echo "--- فقط هسته را برمی‌داریم ---"
-          unzip -o -j ffdec.zip '*ffdec_lib.jar' -d app/libs \
-            || unzip -o -j ffdec.zip '*ffdec.jar' -d app/libs
-          ls -la app/libs
-          echo "--- بررسی وجود کلاس‌های کلیدی ---"
-          for j in app/libs/*.jar; do
-            echo "== $j"
-            unzip -l "$j" | grep -E 'decompiler/flash/SWF\.class|decompiler/flash/abc/ABC\.class' || true
-          done
-
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Build
+      - name: Write project files
+        run: |
+          python3 - <<'PY'
+          import os
+          F = {}
+
+          F['settings.gradle.kts'] = r'''pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "SwfEditor"
+          include(":app")
+          '''
+
+          F['build.gradle.kts'] = r'''plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          '''
+
+          F['gradle.properties'] = r'''org.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          '''
+
+          F['app/build.gradle.kts'] = r'''plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "org.dadash.swfeditor"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "org.dadash.swfeditor"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+                  multiDexEnabled = true
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+                  isCoreLibraryDesugaringEnabled = true
+              }
+
+              kotlinOptions { jvmTarget = "17" }
+
+              packaging {
+                  resources.excludes += setOf(
+                      "META-INF/*.SF",
+                      "META-INF/*.RSA",
+                      "META-INF/*.DSA",
+                      "META-INF/MANIFEST.MF",
+                      "META-INF/versions/**",
+                      "module-info.class"
+                  )
+              }
+
+              lint { abortOnError = false }
+          }
+
+          dependencies {
+              implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar"))))
+              coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
+          }
+          '''
+
+          F['app/src/main/AndroidManifest.xml'] = r'''<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="SWF Probe"
+                  android:theme="@android:style/Theme.Material.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          '''
+
+          F['app/src/main/java/org/dadash/swfeditor/MainActivity.kt'] = r'''package org.dadash.swfeditor
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.util.Log
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              private lateinit var log: TextView
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(24, 24, 24, 24)
+                  log = TextView(this)
+                  log.textSize = 10f
+                  log.setTextIsSelectable(true)
+                  val btn = Button(this)
+                  btn.text = "Select SWF and probe FFDec"
+                  btn.setOnClickListener {
+                      val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                      i.addCategory(Intent.CATEGORY_OPENABLE)
+                      i.type = "*/*"
+                      startActivityForResult(i, 1)
+                  }
+                  val sc = ScrollView(this)
+                  sc.addView(log)
+                  root.addView(btn)
+                  root.addView(sc)
+                  setContentView(root)
+                  say("ready - pick a .swf file")
+              }
+
+              override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+                  super.onActivityResult(req, res, data)
+                  if (req != 1 || res != RESULT_OK) return
+                  val uri = data?.data ?: return
+                  Thread {
+                      try {
+                          val bytes = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+                          say("file bytes: " + bytes.size)
+                          val out = Probe.run(bytes)
+                          runOnUiThread { log.text = out }
+                      } catch (t: Throwable) {
+                          say("ERROR: " + Log.getStackTraceString(t))
+                      }
+                  }.start()
+              }
+
+              private fun say(s: String) = runOnUiThread { log.append(s + "\n") }
+          }
+          '''
+
+          F['app/src/main/java/org/dadash/swfeditor/Probe.kt'] = r'''package org.dadash.swfeditor
+
+          import android.util.Log
+          import java.io.ByteArrayInputStream
+          import java.io.InputStream
+
+          object Probe {
+              private fun def(t: Class<*>): Any? = when (t.name) {
+                  "boolean" -> false
+                  "int" -> 0
+                  "long" -> 0L
+                  "double" -> 0.0
+                  "float" -> 0f
+                  else -> null
+              }
+
+              fun run(bytes: ByteArray): String {
+                  val sb = StringBuilder()
+                  fun p(s: String) { sb.append(s).append('\n') }
+
+                  p("=== ART environment ===")
+                  for (n in listOf("java.awt.image.BufferedImage", "javax.swing.JFrame")) {
+                      try { Class.forName(n); p("present: $n") }
+                      catch (t: Throwable) { p("absent: $n (" + t.javaClass.simpleName + ")") }
+                  }
+
+                  p("")
+                  p("=== FFDec classes ===")
+                  var swfCls: Class<*>? = null
+                  for (n in listOf(
+                      "com.jpexs.decompiler.flash.SWF",
+                      "com.jpexs.decompiler.flash.abc.ABC",
+                      "com.jpexs.decompiler.flash.abc.ABCConstantPool"
+                  )) {
+                      try {
+                          val c = Class.forName(n)
+                          p("OK   $n")
+                          if (n.endsWith(".SWF")) swfCls = c
+                          for (ct in c.constructors) {
+                              p("     ctor(" + ct.parameterTypes.joinToString(",") { it.simpleName } + ")")
+                          }
+                      } catch (t: Throwable) {
+                          p("FAIL $n -> " + t.javaClass.name + ": " + t.message)
+                      }
+                  }
+
+                  val c = swfCls ?: return sb.append("\ncore class not found\n").toString()
+
+                  p("")
+                  p("=== open SWF ===")
+                  try {
+                      val ctor = c.constructors.filter {
+                          it.parameterTypes.isNotEmpty() &&
+                          it.parameterTypes[0] == InputStream::class.java
+                      }.minByOrNull { it.parameterTypes.size }
+                      if (ctor == null) {
+                          p("no InputStream constructor")
+                          return sb.toString()
+                      }
+                      val args = ctor.parameterTypes.mapIndexed { i, t ->
+                          if (i == 0) ByteArrayInputStream(bytes) else def(t)
+                      }.toTypedArray()
+                      val swf = ctor.newInstance(*args)
+                      p("opened: " + swf.javaClass.name)
+
+                      val m = swf.javaClass.methods.firstOrNull {
+                          it.name == "getTags" && it.parameterTypes.isEmpty()
+                      }
+                      if (m != null) {
+                          val tags = m.invoke(swf) as? Iterable<*>
+                          p("tag count: " + (tags?.count() ?: -1))
+                          tags?.take(400)?.forEach { p("     " + it?.javaClass?.simpleName) }
+                      } else {
+                          p("getTags missing; available methods:")
+                          swf.javaClass.methods.map { it.name }.distinct().sorted()
+                              .forEach { p("     $it") }
+                      }
+                  } catch (t: Throwable) {
+                      p("CRASH:")
+                      p(Log.getStackTraceString(t))
+                  }
+                  return sb.toString()
+              }
+          }
+          '''
+
+          F['.gitignore'] = r'''.gradle/
+          build/
+          app/build/
+          app/libs/
+          api/
+          ffdec.zip
+          rel.json
+          local.properties
+          '''
+
+          for path, text in F.items():
+              d = os.path.dirname(path)
+              if d:
+                  os.makedirs(d, exist_ok=True)
+              with open(path, 'w', encoding='utf-8') as f:
+                  f.write(text.lstrip('\n'))
+              print('wrote', path)
+          PY
+
+      - name: Download FFDec
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ffdec_raw
+          curl -sL https://api.github.com/repos/jindrapetrik/jpexs-decompiler/releases/latest -o /tmp/rel.json
+          URL=$(jq -r '[.assets[] | select(.name|endswith(".zip"))][0].browser_download_url' /tmp/rel.json)
+          echo "asset: $URL"
+          curl -sL "$URL" -o /tmp/ffdec.zip
+          unzip -o -j /tmp/ffdec.zip '*.jar' -d /tmp/ffdec_raw
+          ls -la /tmp/ffdec_raw
+
+      - name: Merge jars (dedup, ffdec_lib first)
+        run: |
+          python3 - <<'PY'
+          import os, glob, zipfile
+          RAW = '/tmp/ffdec_raw'
+          OUT = 'app/libs/ffdec-all.jar'
+          os.makedirs('app/libs', exist_ok=True)
+          for f in glob.glob('app/libs/*.jar'):
+              os.remove(f)
+          jars = glob.glob(os.path.join(RAW, '*.jar'))
+          def rank(p):
+              n = os.path.basename(p).lower()
+              if n == 'ffdec_lib.jar':
+                  return (0, n)
+              if 'fix' in n:
+                  return (1, n)
+              return (2, n)
+          jars.sort(key=rank)
+          seen = set()
+          kept = dup = skipped = 0
+          with zipfile.ZipFile(OUT, 'w', zipfile.ZIP_DEFLATED) as out:
+              for j in jars:
+                  with zipfile.ZipFile(j) as z:
+                      for info in z.infolist():
+                          n = info.filename
+                          if n.endswith('/'):
+                              continue
+                          if n.startswith('META-INF/') and not n.startswith('META-INF/services/'):
+                              continue
+                          if os.path.basename(n) == 'module-info.class':
+                              continue
+                          if n.startswith('kotlin/') or n.startswith('org/jetbrains/'):
+                              skipped += 1
+                              continue
+                          if n in seen:
+                              dup += 1
+                              continue
+                          seen.add(n)
+                          out.writestr(n, z.read(n))
+                          kept += 1
+          print('order:', [os.path.basename(x) for x in jars])
+          print('kept=%d dup_dropped=%d kotlin_skipped=%d' % (kept, dup, skipped))
+          print('merged MB: %.1f' % (os.path.getsize(OUT) / 1048576.0))
+          PY
+
+      - name: Dump FFDec API
+        if: always()
+        run: |
+          mkdir -p api
+          JAR=app/libs/ffdec-all.jar
+          if [ -f "$JAR" ]; then
+            unzip -Z1 "$JAR" | grep '\.class$' | sed 's#/#.#g; s#\.class$##' | sort > api/classes.txt
+            echo "total classes: $(wc -l < api/classes.txt)"
+            grep -E 'flash\.SWF$|flash\.abc\.ABC$|ABCConstantPool$|DoABC.*Tag$|AVM2Code$|ScriptPack$|AVM2Assembler$|PCodeParser$' api/classes.txt | head -40 > api/keys.txt || true
+            : > api/api.txt
+            while read -r c; do
+              echo "===== $c =====" >> api/api.txt
+              javap -classpath "$JAR" "$c" >> api/api.txt 2>&1 || true
+            done < api/keys.txt
+            wc -l api/api.txt
+          else
+            echo "jar not found" > api/classes.txt
+          fi
+
+      - name: Build debug APK
         run: gradle assembleDebug --no-daemon --stacktrace
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload API dump
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ffdec-api
+          path: api/*.txt
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: swf-probe-debug
           path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: warn

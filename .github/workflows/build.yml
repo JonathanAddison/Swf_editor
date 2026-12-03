@@ -9,11 +9,9 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-      - name: Fetch FFDec jars
+      - name: Accept licenses
+        run: yes | sdkmanager --licenses || true
+      - name: Fetch FFDec
         run: |
           mkdir -p app/libs
           curl -sL https://api.github.com/repos/jindrapetrik/jpexs-decompiler/releases/latest -o rel.json
@@ -22,6 +20,7 @@ jobs:
           curl -sL "$URL" -o ffdec.zip
           unzip -o -j ffdec.zip '*.jar' -d app/libs
           ls -la app/libs
+      - uses: gradle/actions/setup-gradle@v4
       - run: gradle assembleDebug --no-daemon --stacktrace
       - uses: actions/upload-artifact@v4
         with:

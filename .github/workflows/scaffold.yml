@@ -1,43 +1,44 @@
-name: Scaffold project
+name: Scaffold
 on: workflow_dispatch
 permissions:
   contents: write
 jobs:
-  scaffold:
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       
-      - name: Write project files
+      - name: Create files
         run: |
-          set -euo pipefail
+          python3 << 'PYEOF'
+          import os
           
           # settings.gradle.kts
-          cat > settings.gradle.kts <<'EOF'
-          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          with open('settings.gradle.kts', 'w') as f:
+              f.write('''pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
           rootProject.name = "SwfEditor"
           include(":app")
-          EOF
+          ''')
           
           # build.gradle.kts
-          cat > build.gradle.kts <<'EOF'
-          plugins {
+          with open('build.gradle.kts', 'w') as f:
+              f.write('''plugins {
               id("com.android.application") version "8.5.2" apply false
               id("org.jetbrains.kotlin.android") version "1.9.24" apply false
           }
-          EOF
+          ''')
           
           # gradle.properties
-          cat > gradle.properties <<'EOF'
-          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          with open('gradle.properties', 'w') as f:
+              f.write('''org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
           android.useAndroidX=true
-          EOF
+          ''')
           
           # app/build.gradle.kts
-          mkdir -p app/src/main/java/org/dadash/swfeditor
-          cat > app/build.gradle.kts <<'EOF'
-          plugins {
+          os.makedirs('app/src/main/java/org/dadash/swfeditor', exist_ok=True)
+          with open('app/build.gradle.kts', 'w') as f:
+              f.write('''plugins {
               id("com.android.application")
               id("org.jetbrains.kotlin.android")
           }
@@ -64,12 +65,11 @@ jobs:
               implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar"))))
               coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
           }
-          EOF
+          ''')
           
           # AndroidManifest.xml
-          mkdir -p app/src/main
-          cat > app/src/main/AndroidManifest.xml <<'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
+          with open('app/src/main/AndroidManifest.xml', 'w') as f:
+              f.write('''<?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <application android:label="SWF Probe"
                   android:theme="@android:style/Theme.Material.Light">
@@ -81,11 +81,11 @@ jobs:
                   </activity>
               </application>
           </manifest>
-          EOF
+          ''')
           
           # MainActivity.kt
-          cat > app/src/main/java/org/dadash/swfeditor/MainActivity.kt <<'EOF'
-          package org.dadash.swfeditor
+          with open('app/src/main/java/org/dadash/swfeditor/MainActivity.kt', 'w') as f:
+              f.write('''package org.dadash.swfeditor
           
           import android.app.Activity
           import android.content.Intent
@@ -139,13 +139,13 @@ jobs:
                   }.start()
               }
           
-              private fun say(s: String) = runOnUiThread { log.append(s + "\n") }
+              private fun say(s: String) = runOnUiThread { log.append(s + "\\n") }
           }
-          EOF
+          ''')
           
           # Probe.kt
-          cat > app/src/main/java/org/dadash/swfeditor/Probe.kt <<'EOF'
-          package org.dadash.swfeditor
+          with open('app/src/main/java/org/dadash/swfeditor/Probe.kt', 'w') as f:
+              f.write('''package org.dadash.swfeditor
           
           import android.util.Log
           import java.io.ByteArrayInputStream
@@ -163,7 +163,7 @@ jobs:
           
               fun run(bytes: ByteArray): String {
                   val sb = StringBuilder()
-                  fun p(s: String) { sb.append(s).append('\n') }
+                  fun p(s: String) { sb.append(s).append('\\n') }
           
                   p("=== محیط (ART) ===")
                   for (n in listOf("java.awt.image.BufferedImage", "javax.swing.JFrame")) {
@@ -191,7 +191,7 @@ jobs:
                       }
                   }
           
-                  val c = swfCls ?: return sb.append("\nهسته پیدا نشد.\n").toString()
+                  val c = swfCls ?: return sb.append("\\nهسته پیدا نشد.\\n").toString()
           
                   p("")
                   p("=== باز کردن SWF ===")
@@ -229,22 +229,26 @@ jobs:
                   return sb.toString()
               }
           }
-          EOF
+          ''')
           
           # .gitignore
-          cat > .gitignore <<'EOF'
-          .gradle/
+          with open('.gitignore', 'w') as f:
+              f.write('''.gradle/
           build/
           app/build/
           app/libs/
           ffdec.zip
           rel.json
           local.properties
-          EOF
-
-      - name: Commit and push
+          ''')
+          
+          print("All files created successfully")
+          PYEOF
+      
+      - name: Commit
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "scaffold: project files (no
+          git commit -m "scaffold" || echo "nothing"
+          git push

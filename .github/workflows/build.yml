@@ -1,0 +1,29 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Fetch FFDec jars
+        run: |
+          mkdir -p app/libs
+          curl -sL https://api.github.com/repos/jindrapetrik/jpexs-decompiler/releases/latest -o rel.json
+          URL=$(jq -r '[.assets[] | select(.name|endswith(".zip"))][0].browser_download_url' rel.json)
+          echo "asset: $URL"
+          curl -sL "$URL" -o ffdec.zip
+          unzip -o -j ffdec.zip '*.jar' -d app/libs
+          ls -la app/libs
+      - run: gradle assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: swf-probe-debug
+          path: app/build/outputs/apk/debug/*.apk

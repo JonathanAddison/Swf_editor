@@ -231,39 +231,6 @@ jobs:
           }
           EOF
           
-          # build.yml
-          mkdir -p .github/workflows
-          cat > .github/workflows/build.yml <<'EOF'
-          name: Build APK
-          on: [push, workflow_dispatch]
-          jobs:
-            build:
-              runs-on: ubuntu-latest
-              steps:
-                - uses: actions/checkout@v4
-                - uses: actions/setup-java@v4
-                  with:
-                    distribution: temurin
-                    java-version: '17'
-                - name: Accept Android SDK licenses
-                  run: yes | sdkmanager --licenses || true
-                - name: Fetch FFDec jars
-                  run: |
-                    mkdir -p app/libs
-                    curl -sL https://api.github.com/repos/jindrapetrik/jpexs-decompiler/releases/latest -o rel.json
-                    URL=$(jq -r '[.assets[] | select(.name|endswith(".zip"))][0].browser_download_url' rel.json)
-                    echo "asset: $URL"
-                    curl -sL "$URL" -o ffdec.zip
-                    unzip -o -j ffdec.zip '*.jar' -d app/libs
-                    ls -la app/libs
-                - uses: gradle/actions/setup-gradle@v4
-                - run: gradle assembleDebug --no-daemon --stacktrace
-                - uses: actions/upload-artifact@v4
-                  with:
-                    name: swf-probe-debug
-                    path: app/build/outputs/apk/debug/*.apk
-          EOF
-          
           # .gitignore
           cat > .gitignore <<'EOF'
           .gradle/
@@ -280,5 +247,4 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          git commit -m "scaffold: FFDec probe app" || echo "nothing to commit"
-          git push
+          git commit -m "scaffold: project files (no

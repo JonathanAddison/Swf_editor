@@ -1,6 +1,5 @@
 name: Build APK
 on: [push, workflow_dispatch]
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -15,99 +14,35 @@ jobs:
       - name: Accept Android SDK licenses
         run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
 
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-
-      - name: Download FFDec distribution
+      - name: Fetch FFDec core only
         run: |
           set -euo pipefail
-          mkdir -p /tmp/ffdec_raw
-          curl -sL https://api.github.com/repos/jindrapetrik/jpexs-decompiler/releases/latest -o /tmp/rel.json
-          URL=$(jq -r '[.assets[] | select(.name|endswith(".zip"))][0].browser_download_url' /tmp/rel.json)
+          mkdir -p app/libs
+          rm -f app/libs/*.jar
+          curl -sL https://api.github.com/repos/jindrapetrik/jpexs-decompiler/releases/latest -o rel.json
+          URL=$(jq -r '[.assets[] | select(.name|endswith(".zip"))][0].browser_download_url' rel.json)
           echo "asset: $URL"
-          curl -sL "$URL" -o /tmp/ffdec.zip
-          unzip -o -j /tmp/ffdec.zip '*.jar' -d /tmp/ffdec_raw
-          ls -la /tmp/ffdec_raw
+          curl -sL "$URL" -o ffdec.zip
+          echo "--- همه jarهای موجود در زیپ ---"
+          unzip -l ffdec.zip | grep -E '\.jar$' || true
+          echo "--- فقط هسته را برمی‌داریم ---"
+          unzip -o -j ffdec.zip '*ffdec_lib.jar' -d app/libs \
+            || unzip -o -j ffdec.zip '*ffdec.jar' -d app/libs
+          ls -la app/libs
+          echo "--- بررسی وجود کلاس‌های کلیدی ---"
+          for j in app/libs/*.jar; do
+            echo "== $j"
+            unzip -l "$j" | grep -E 'decompiler/flash/SWF\.class|decompiler/flash/abc/ABC\.class' || true
+          done
 
-      - name: Merge jars into one (dedup, ffdec_lib first)
-        run: |
-          python3 - <<'PY'
-          import os, glob, zipfile
-          RAW = '/tmp/ffdec_raw'
-          OUT = 'app/libs/ffdec-all.jar'
-          os.makedirs('app/libs', exist_ok=True)
-          for f in glob.glob('app/libs/*.jar'):
-              os.remove(f)
-          jars = glob.glob(os.path.join(RAW, '*.jar'))
-          def rank(p):
-              n = os.path.basename(p).lower()
-              if n == 'ffdec_lib.jar':
-                  return (0, n)
-              if 'fix' in n:
-                  return (1, n)
-              return (2, n)
-          jars.sort(key=rank)
-          seen = set()
-          kept = dup = skipped = 0
-          with zipfile.ZipFile(OUT, 'w', zipfile.ZIP_DEFLATED) as out:
-              for j in jars:
-                  with zipfile.ZipFile(j) as z:
-                      for info in z.infolist():
-                          n = info.filename
-                          if n.endswith('/'):
-                              continue
-                          if n.startswith('META-INF/') and not n.startswith('META-INF/services/'):
-                              continue
-                          if os.path.basename(n) == 'module-info.class':
-                              continue
-                          if n.startswith('kotlin/') or n.startswith('org/jetbrains/'):
-                              skipped += 1
-                              continue
-                          if n in seen:
-                              dup += 1
-                              continue
-                          seen.add(n)
-                          out.writestr(n, z.read(n))
-                          kept += 1
-          print('order:', [os.path.basename(x) for x in jars])
-          print('kept=%d  duplicates_dropped=%d  kotlin_skipped=%d' % (kept, dup, skipped))
-          print('merged size MB: %.1f' % (os.path.getsize(OUT) / 1048576.0))
-          PY
-
-      - name: Dump FFDec API (for next step)
-        if: always()
-        run: |
-          mkdir -p api
-          JAR=app/libs/ffdec-all.jar
-          if [ -f "$JAR" ]; then
-            unzip -Z1 "$JAR" | grep '\.class$' | sed 's#/#.#g; s#\.class$##' | sort > api/classes.txt
-            echo "total classes: $(wc -l < api/classes.txt)"
-            grep -E 'flash\.SWF$|flash\.abc\.ABC$|ABCConstantPool$|DoABC.*Tag$|AVM2Code$|ScriptPack$|AVM2Assembler$|PCodeParser$' api/classes.txt | head -40 > api/keys.txt || true
-            : > api/api.txt
-            while read -r c; do
-              echo "===== $c =====" >> api/api.txt
-              javap -classpath "$JAR" "$c" >> api/api.txt 2>&1 || true
-            done < api/keys.txt
-            wc -l api/api.txt
-          else
-            echo "jar not found" > api/classes.txt
-          fi
-
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace --warning-mode all
-
-      - name: Upload API dump
-        uses: actions/upload-artifact@v4
-        if: always()
+      - uses: gradle/actions/setup-gradle@v4
         with:
-          name: ffdec-api
-          path: api/*.txt
+          gradle-version: '8.9'
 
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        if: always()
+      - name: Build
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
         with:
           name: swf-probe-debug
           path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: warn

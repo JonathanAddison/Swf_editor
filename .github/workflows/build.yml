@@ -7,14 +7,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Accept SDK licenses
-        run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
+        with: { distribution: temurin, java-version: '17' }
+      - run: yes | sdkmanager --licenses > /dev/null 2>&1 || true
       - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
+        with: { gradle-version: '8.9' }
 
       - name: Write project files
         run: |
@@ -49,8 +45,8 @@ jobs:
                   applicationId = "org.dadash.swfeditor"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "0.2"
+                  versionCode = 3
+                  versionName = "0.3"
                   multiDexEnabled = true
               }
               compileOptions {
@@ -61,8 +57,8 @@ jobs:
               kotlinOptions { jvmTarget = "17" }
               packaging {
                   resources.excludes += setOf(
-                      "META-INF/*.SF", "META-INF/*.RSA", "META-INF/*.DSA",
-                      "META-INF/MANIFEST.MF", "META-INF/versions/**", "module-info.class")
+                      "META-INF/*.SF","META-INF/*.RSA","META-INF/*.DSA",
+                      "META-INF/MANIFEST.MF","META-INF/versions/**","module-info.class")
               }
               lint { abortOnError = false }
           }
@@ -76,7 +72,8 @@ jobs:
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <application android:label="SWF Probe" android:largeHeap="true"
                   android:theme="@android:style/Theme.Material.Light">
-                  <activity android:name=".MainActivity" android:exported="true">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -92,46 +89,101 @@ jobs:
           import android.content.Intent
           import android.os.Bundle
           import android.util.Log
+          import android.view.View
           import android.widget.Button
           import android.widget.LinearLayout
           import android.widget.ScrollView
           import android.widget.TextView
+          import java.io.ByteArrayOutputStream
+          import java.io.File
 
           class MainActivity : Activity() {
               private lateinit var log: TextView
+              private lateinit var sc: ScrollView
+              private val sb = StringBuilder()
+              private var lf: File? = null
+
+              fun emit(s: String) {
+                  val snap: String
+                  synchronized(sb) { sb.append(s).append('\n'); snap = sb.toString() }
+                  try { lf?.appendText(s + "\n") } catch (_: Throwable) {}
+                  runOnUiThread { log.text = snap; sc.post { sc.fullScroll(View.FOCUS_DOWN) } }
+              }
+
+              private fun bg(name: String, f: () -> Unit) {
+                  Thread({
+                      try { f() }
+                      catch (t: Throwable) { emit("FAIL " + name + " :: " + Log.getStackTraceString(t)) }
+                      emit("--- done: " + name + " ---")
+                  }, name).start()
+              }
+
               override fun onCreate(b: Bundle?) {
                   super.onCreate(b)
+                  try {
+                      lf = File(getExternalFilesDir(null), "log.txt")
+                      lf?.writeText("")
+                  } catch (_: Throwable) {}
+
+                  Thread.setDefaultUncaughtExceptionHandler { t, e ->
+                      try { emit("UNCAUGHT[" + t.name + "] " + Log.getStackTraceString(e)) } catch (_: Throwable) {}
+                  }
+
                   val root = LinearLayout(this)
                   root.orientation = LinearLayout.VERTICAL
-                  root.setPadding(20, 20, 20, 20)
-                  log = TextView(this)
-                  log.textSize = 9f
-                  log.setTextIsSelectable(true)
-                  val btn = Button(this)
-                  btn.text = "Select SWF"
-                  btn.setOnClickListener {
-                      val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
-                      i.addCategory(Intent.CATEGORY_OPENABLE)
-                      i.type = "*/*"
-                      startActivityForResult(i, 1)
+                  root.setPadding(16, 16, 16, 16)
+                  log = TextView(this); log.textSize = 9f; log.setTextIsSelectable(true)
+                  sc = ScrollView(this); sc.addView(log)
+
+                  val b1 = Button(this); b1.text = "1) TEST (no file)"
+                  b1.setOnClickListener { bg("test") { Probe.classes { emit(it) } } }
+
+                  val b2 = Button(this); b2.text = "2) PICK SWF"
+                  b2.setOnClickListener {
+                      emit("opening picker...")
+                      try {
+                          val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                          i.addCategory(Intent.CATEGORY_OPENABLE)
+                          i.type = "*/*"
+                          i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                          startActivityForResult(i, 1)
+                      } catch (t: Throwable) { emit("picker error: " + Log.getStackTraceString(t)) }
                   }
-                  val sc = ScrollView(this)
-                  sc.addView(log)
-                  root.addView(btn)
-                  root.addView(sc)
+
+                  root.addView(b1); root.addView(b2); root.addView(sc)
                   setContentView(root)
+                  emit("app started")
+                  emit("log file: " + (lf?.absolutePath ?: "none"))
               }
+
               override fun onActivityResult(req: Int, res: Int, data: Intent?) {
                   super.onActivityResult(req, res, data)
-                  if (req != 1 || res != RESULT_OK) return
-                  val uri = data?.data ?: return
-                  Thread {
-                      val r = try {
-                          val b = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
-                          "bytes=" + b.size + "\n" + Probe.run(b)
-                      } catch (t: Throwable) { Log.getStackTraceString(t) }
-                      runOnUiThread { log.text = r }
-                  }.start()
+                  emit("onActivityResult req=" + req + " res=" + res + " uri=" + data?.data)
+                  if (req != 1 || res != RESULT_OK) { emit("picker cancelled"); return }
+                  val uri = data?.data ?: run { emit("uri null"); return }
+                  bg("read+probe") {
+                      emit("opening stream...")
+                      val ins = contentResolver.openInputStream(uri)
+                      if (ins == null) { emit("stream is NULL"); return@bg }
+                      val bos = ByteArrayOutputStream()
+                      val buf = ByteArray(65536)
+                      var total = 0
+                      while (true) {
+                          val n = ins.read(buf)
+                          if (n <= 0) break
+                          bos.write(buf, 0, n); total += n
+                          if (total % 4194304 < 65536) emit("read " + total + " bytes")
+                      }
+                      ins.close()
+                      val bytes = bos.toByteArray()
+                      emit("file size = " + bytes.size)
+                      val head = bytes.take(8).joinToString(" ") { String.format("%02X", it) }
+                      emit("header hex = " + head)
+                      emit("signature = " + String(bytes, 0, minOf(3, bytes.size), Charsets.US_ASCII))
+                      Probe.classes { emit(it) }
+                      Probe.swf(bytes) { emit(it) }
+                      Probe.abcDirect(bytes) { emit(it) }
+                  }
               }
           }
           '''
@@ -141,99 +193,145 @@ jobs:
           import android.util.Log
           import java.io.ByteArrayInputStream
           import java.io.InputStream
+          import java.util.zip.Inflater
 
           object Probe {
-              fun run(bytes: ByteArray): String {
-                  val out = StringBuilder()
-                  fun p(s: String) { out.append(s).append('\n') }
-                  fun stage(name: String, f: () -> Unit) {
-                      p("")
-                      p("--- $name ---")
-                      try { f() } catch (t: Throwable) {
-                          p("FAIL $name :: " + t.javaClass.name + ": " + t.message)
-                          p(Log.getStackTraceString(t))
-                      }
+              private fun st(name: String, e: (String) -> Unit, f: () -> Unit) {
+                  e("")
+                  e("--- $name ---")
+                  try { f() } catch (t: Throwable) {
+                      e("FAIL $name :: " + t.javaClass.name + ": " + t.message)
+                      e(Log.getStackTraceString(t))
                   }
+              }
 
-                  stage("awt stubs") {
+              fun classes(e: (String) -> Unit) {
+                  st("awt stubs", e) {
                       for (n in listOf("java.awt.Color", "java.awt.Point", "java.awt.Dimension")) {
-                          try { Class.forName(n); p("ok   $n") }
-                          catch (t: Throwable) { p("miss $n (" + t.javaClass.simpleName + ")") }
+                          try { Class.forName(n); e("ok   $n") }
+                          catch (t: Throwable) { e("miss $n (" + t.javaClass.simpleName + ": " + t.message + ")") }
                       }
                   }
-
-                  stage("classes") {
+                  st("ffdec classes", e) {
                       for (n in listOf(
                           "com.jpexs.decompiler.flash.SWF",
-                          "com.jpexs.decompiler.flash.SWFInputStream",
                           "com.jpexs.decompiler.flash.abc.ABC",
                           "com.jpexs.decompiler.flash.abc.ABCInputStream",
-                          "com.jpexs.decompiler.flash.abc.ClassPath",
-                          "com.jpexs.decompiler.flash.abc.ScriptPack",
                           "com.jpexs.decompiler.flash.abc.avm2.AVM2ConstantPool",
-                          "com.jpexs.decompiler.flash.tags.ABCContainerTag",
-                          "com.jpexs.decompiler.flash.configuration.Configuration"
+                          "com.jpexs.helpers.MemoryInputStream",
+                          "com.jpexs.decompiler.flash.abc.types.MethodBody"
                       )) {
-                          try { Class.forName(n); p("ok   $n") }
-                          catch (t: Throwable) { p("miss $n -> " + t.javaClass.simpleName + ": " + t.message) }
+                          try {
+                              val c = Class.forName(n)
+                              e("ok   $n")
+                              for (ct in c.constructors.take(8))
+                                  e("     ctor(" + ct.parameterTypes.joinToString(",") { it.simpleName } + ")")
+                          } catch (t: Throwable) { e("miss $n -> " + t.javaClass.simpleName + ": " + t.message) }
                       }
                   }
+              }
 
+              fun swf(bytes: ByteArray, e: (String) -> Unit) {
                   var swf: Any? = null
-                  stage("open SWF") {
+                  st("open SWF", e) {
                       val c = Class.forName("com.jpexs.decompiler.flash.SWF")
-                      val ctor = c.getConstructor(InputStream::class.java, java.lang.Boolean.TYPE)
-                      swf = ctor.newInstance(ByteArrayInputStream(bytes), false)
-                      p("opened ok")
+                      val ct = c.getConstructor(InputStream::class.java, java.lang.Boolean.TYPE)
+                      swf = ct.newInstance(ByteArrayInputStream(bytes), true)
+                      e("opened ok")
                   }
-                  val s = swf ?: return out.toString()
-
-                  stage("header") {
+                  val s = swf ?: return
+                  st("header", e) {
                       val c = s.javaClass
-                      p("version=" + c.getField("version").get(s))
-                      p("frameCount=" + c.getField("frameCount").get(s))
-                      p("compression=" + c.getField("compression").get(s))
-                      p("isAS3=" + c.getMethod("isAS3").invoke(s))
-                      p("documentClass=" + c.getMethod("getDocumentClass").invoke(s))
+                      e("version=" + c.getField("version").get(s))
+                      e("frameCount=" + c.getField("frameCount").get(s))
+                      e("isAS3=" + c.getMethod("isAS3").invoke(s))
+                      e("documentClass=" + c.getMethod("getDocumentClass").invoke(s))
                   }
-
-                  stage("tags") {
-                      val o = s.javaClass.getMethod("getTags").invoke(s)
-                      p("type=" + o?.javaClass?.name)
-                      val list = (o as? Iterable<*>)?.toList() ?: emptyList<Any?>()
-                      p("count=" + list.size)
-                      val h = LinkedHashMap<String, Int>()
-                      for (t in list) {
-                          val n = t?.javaClass?.simpleName ?: "null"
-                          h[n] = (h[n] ?: 0) + 1
-                      }
-                      for ((k, v) in h) p("  $k x$v")
-                  }
-
-                  stage("class tree") {
+                  st("class tree", e) {
                       val packs = s.javaClass.getMethod("getAS3Packs").invoke(s) as List<*>
-                      p("count=" + packs.size)
-                      for (pk in packs.take(80)) {
+                      e("count=" + packs.size)
+                      for (pk in packs.take(60)) {
                           if (pk == null) continue
-                          p("  " + pk.javaClass.getMethod("getClassPath").invoke(pk))
+                          e("  " + pk.javaClass.getMethod("getClassPath").invoke(pk))
                       }
                   }
+              }
 
-                  stage("abc internals") {
-                      val l = s.javaClass.getMethod("getAbcList").invoke(s) as List<*>
-                      p("abcTags=" + l.size)
-                      for (t in l.take(5)) {
-                          if (t == null) continue
-                          val abc = t.javaClass.getMethod("getABC").invoke(t) ?: continue
-                          val ac = abc.javaClass
-                          val ii = ac.getField("instance_info").get(abc) as List<*>
-                          val mi = ac.getField("method_info").get(abc) as List<*>
-                          val bd = ac.getField("bodies").get(abc) as List<*>
-                          p("  " + t.javaClass.simpleName + " classes=" + ii.size +
-                            " methods=" + mi.size + " bodies=" + bd.size)
+              /** مسیر جایگزین: بدون کلاس SWF، مستقیم ABC */
+              fun abcDirect(bytes: ByteArray, e: (String) -> Unit) {
+                  st("manual container", e) {
+                      val sig = String(bytes, 0, 3, Charsets.US_ASCII)
+                      e("sig=$sig")
+                      if (sig != "FWS" && sig != "CWS") { e("ZWS یا ناشناخته - این مسیر فعلاً رد می‌شود"); return@st }
+                      val body: ByteArray = if (sig == "FWS") bytes.copyOfRange(8, bytes.size) else {
+                          val inf = Inflater(); inf.setInput(bytes, 8, bytes.size - 8)
+                          val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(65536)
+                          while (!inf.finished()) { val n = inf.inflate(buf); if (n == 0) break; out.write(buf, 0, n) }
+                          inf.end(); out.toByteArray()
                       }
+                      e("body=" + body.size)
+                      var p = (5 + 4 * ((body[0].toInt() and 0xFF) shr 3) + 7) / 8 + 4
+                      var found = 0
+                      while (p + 2 <= body.size && found < 3) {
+                          val h = (body[p].toInt() and 0xFF) or ((body[p+1].toInt() and 0xFF) shl 8); p += 2
+                          val code = h shr 6; var len = h and 0x3F
+                          if (len == 0x3F) {
+                              len = (body[p].toInt() and 0xFF) or ((body[p+1].toInt() and 0xFF) shl 8) or
+                                    ((body[p+2].toInt() and 0xFF) shl 16) or ((body[p+3].toInt() and 0xFF) shl 24)
+                              p += 4
+                          }
+                          if (code == 82 || code == 72) {
+                              var off = p
+                              val end = p + len
+                              // پیدا کردن شروع ABC با آزمون minor/major
+                              val cands = mutableListOf(p, p + 4)
+                              var z = p + 4
+                              while (z < end && body[z] != 0.toByte()) z++
+                              if (z < end) cands.add(z + 1)
+                              for (c0 in cands) {
+                                  if (c0 + 4 > end) continue
+                                  val mi = (body[c0].toInt() and 0xFF) or ((body[c0+1].toInt() and 0xFF) shl 8)
+                                  val ma = (body[c0+2].toInt() and 0xFF) or ((body[c0+3].toInt() and 0xFF) shl 8)
+                                  if (ma in 45..55 && mi in 0..30) { off = c0; break }
+                              }
+                              val abcBytes = body.copyOfRange(off, end)
+                              e("tag $code  abcOffset=$off  abcSize=${abcBytes.size}")
+                              tryAbc(abcBytes, e)
+                              found++
+                          }
+                          p += len
+                      }
+                      if (found == 0) e("هیچ تگ DoABC پیدا نشد")
                   }
-                  return out.toString()
+              }
+
+              private fun tryAbc(abcBytes: ByteArray, e: (String) -> Unit) {
+                  try {
+                      val mis = Class.forName("com.jpexs.helpers.MemoryInputStream")
+                      val mem = try { mis.getConstructor(ByteArray::class.java).newInstance(abcBytes) }
+                                catch (_: Throwable) { mis.getConstructor(InputStream::class.java).newInstance(ByteArrayInputStream(abcBytes)) }
+                      val ais = Class.forName("com.jpexs.decompiler.flash.abc.ABCInputStream")
+                          .getConstructor(mis).newInstance(mem)
+                      val ac = Class.forName("com.jpexs.decompiler.flash.abc.ABC")
+                      val swfC = Class.forName("com.jpexs.decompiler.flash.SWF")
+                      val tagC = Class.forName("com.jpexs.decompiler.flash.tags.ABCContainerTag")
+                      val abc = ac.getConstructor(
+                          Class.forName("com.jpexs.decompiler.flash.abc.ABCInputStream"), swfC, tagC
+                      ).newInstance(ais, null, null)
+                      e("ABC parsed OK")
+                      val ii = ac.getField("instance_info").get(abc) as List<*>
+                      val mi2 = ac.getField("method_info").get(abc) as List<*>
+                      val bd = ac.getField("bodies").get(abc) as List<*>
+                      e("classes=" + ii.size + " methods=" + mi2.size + " bodies=" + bd.size)
+                      val cp = ac.getField("constants").get(abc)
+                      val cnt = cp.javaClass.getMethod("getStringCount").invoke(cp) as Int
+                      e("strings=" + cnt)
+                      for (i in 1..minOf(cnt - 1, 25))
+                          e("  s$i=" + cp.javaClass.getMethod("getString", Integer.TYPE).invoke(cp, i))
+                  } catch (t: Throwable) {
+                      e("tryAbc FAIL :: " + t.javaClass.name + ": " + t.message)
+                      e(Log.getStackTraceString(t))
+                  }
               }
           }
           '''
@@ -263,140 +361,82 @@ jobs:
           package java.awt;
           public class Color implements java.io.Serializable {
               private final int value;
-              public Color(int r, int g, int b) { this(r, g, b, 255); }
-              public Color(int r, int g, int b, int a) {
-                  value = ((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF);
-              }
-              public Color(int rgb) { value = 0xFF000000 | rgb; }
-              public Color(int rgba, boolean hasAlpha) { value = hasAlpha ? rgba : (0xFF000000 | rgba); }
-              public Color(float r, float g, float b) {
-                  this((int)(r * 255 + 0.5), (int)(g * 255 + 0.5), (int)(b * 255 + 0.5));
-              }
-              public int getRed()   { return (value >> 16) & 0xFF; }
-              public int getGreen() { return (value >> 8) & 0xFF; }
-              public int getBlue()  { return value & 0xFF; }
-              public int getAlpha() { return (value >> 24) & 0xFF; }
-              public int getRGB()   { return value; }
-              public Color brighter() {
-                  int r = getRed(), g = getGreen(), b = getBlue();
-                  int i = (int)(1.0 / (1.0 - 0.3));
-                  if (r == 0 && g == 0 && b == 0) return new Color(i, i, i, getAlpha());
-                  if (r > 0 && r < i) r = i;
-                  if (g > 0 && g < i) g = i;
-                  if (b > 0 && b < i) b = i;
-                  return new Color(Math.min((int)(r / 0.7), 255),
-                                   Math.min((int)(g / 0.7), 255),
-                                   Math.min((int)(b / 0.7), 255), getAlpha());
-              }
-              public Color darker() {
-                  return new Color(Math.max((int)(getRed() * 0.7), 0),
-                                   Math.max((int)(getGreen() * 0.7), 0),
-                                   Math.max((int)(getBlue() * 0.7), 0), getAlpha());
-              }
-              public static int HSBtoRGB(float hue, float sat, float bri) {
-                  int r = 0, g = 0, b = 0;
-                  if (sat == 0) { r = g = b = (int)(bri * 255.0f + 0.5f); }
-                  else {
-                      float h = (hue - (float)Math.floor(hue)) * 6.0f;
-                      float f = h - (float)Math.floor(h);
-                      float p = bri * (1.0f - sat);
-                      float q = bri * (1.0f - sat * f);
-                      float t = bri * (1.0f - (sat * (1.0f - f)));
-                      switch ((int)h) {
-                          case 0: r=(int)(bri*255+0.5f); g=(int)(t*255+0.5f); b=(int)(p*255+0.5f); break;
-                          case 1: r=(int)(q*255+0.5f); g=(int)(bri*255+0.5f); b=(int)(p*255+0.5f); break;
-                          case 2: r=(int)(p*255+0.5f); g=(int)(bri*255+0.5f); b=(int)(t*255+0.5f); break;
-                          case 3: r=(int)(p*255+0.5f); g=(int)(q*255+0.5f); b=(int)(bri*255+0.5f); break;
-                          case 4: r=(int)(t*255+0.5f); g=(int)(p*255+0.5f); b=(int)(bri*255+0.5f); break;
-                          case 5: r=(int)(bri*255+0.5f); g=(int)(p*255+0.5f); b=(int)(q*255+0.5f); break;
+              public Color(int r,int g,int b){ this(r,g,b,255); }
+              public Color(int r,int g,int b,int a){ value=((a&255)<<24)|((r&255)<<16)|((g&255)<<8)|(b&255); }
+              public Color(int rgb){ value=0xFF000000|rgb; }
+              public Color(int rgba,boolean ha){ value=ha?rgba:(0xFF000000|rgba); }
+              public Color(float r,float g,float b){ this((int)(r*255+0.5f),(int)(g*255+0.5f),(int)(b*255+0.5f)); }
+              public int getRed(){ return (value>>16)&255; }
+              public int getGreen(){ return (value>>8)&255; }
+              public int getBlue(){ return value&255; }
+              public int getAlpha(){ return (value>>24)&255; }
+              public int getRGB(){ return value; }
+              public Color brighter(){ return new Color(Math.min((int)(getRed()/0.7),255),Math.min((int)(getGreen()/0.7),255),Math.min((int)(getBlue()/0.7),255),getAlpha()); }
+              public Color darker(){ return new Color((int)(getRed()*0.7),(int)(getGreen()*0.7),(int)(getBlue()*0.7),getAlpha()); }
+              public static int HSBtoRGB(float h,float s,float b){
+                  int r=0,g=0,bl=0;
+                  if(s==0){ r=g=bl=(int)(b*255+0.5f); }
+                  else{
+                      float hh=(h-(float)Math.floor(h))*6f; float f=hh-(float)Math.floor(hh);
+                      float p=b*(1-s), q=b*(1-s*f), t=b*(1-s*(1-f));
+                      switch((int)hh){
+                        case 0: r=(int)(b*255+.5f); g=(int)(t*255+.5f); bl=(int)(p*255+.5f); break;
+                        case 1: r=(int)(q*255+.5f); g=(int)(b*255+.5f); bl=(int)(p*255+.5f); break;
+                        case 2: r=(int)(p*255+.5f); g=(int)(b*255+.5f); bl=(int)(t*255+.5f); break;
+                        case 3: r=(int)(p*255+.5f); g=(int)(q*255+.5f); bl=(int)(b*255+.5f); break;
+                        case 4: r=(int)(t*255+.5f); g=(int)(p*255+.5f); bl=(int)(b*255+.5f); break;
+                        case 5: r=(int)(b*255+.5f); g=(int)(p*255+.5f); bl=(int)(q*255+.5f); break;
                       }
                   }
-                  return 0xFF000000 | (r << 16) | (g << 8) | b;
+                  return 0xFF000000|(r<<16)|(g<<8)|bl;
               }
-              public static Color getHSBColor(float h, float s, float b) { return new Color(HSBtoRGB(h, s, b)); }
-              public static float[] RGBtoHSB(int r, int g, int b, float[] hsb) {
-                  if (hsb == null) hsb = new float[3];
-                  int max = Math.max(r, Math.max(g, b)), min = Math.min(r, Math.min(g, b));
-                  hsb[1] = max == 0 ? 0 : (float)(max - min) / max;
-                  hsb[2] = max / 255.0f;
-                  if (hsb[1] == 0) hsb[0] = 0;
-                  else {
-                      float d = max - min;
-                      float h;
-                      if (max == r) h = (g - b) / d;
-                      else if (max == g) h = 2 + (b - r) / d;
-                      else h = 4 + (r - g) / d;
-                      h /= 6; if (h < 0) h += 1;
-                      hsb[0] = h;
-                  }
-                  return hsb;
-              }
-              public int hashCode() { return value; }
-              public boolean equals(Object o) { return (o instanceof Color) && ((Color)o).value == value; }
-              public String toString() { return "Color[r=" + getRed() + ",g=" + getGreen() + ",b=" + getBlue() + "]"; }
-              public static final Color white = new Color(255,255,255);
-              public static final Color WHITE = white;
-              public static final Color lightGray = new Color(192,192,192);
-              public static final Color LIGHT_GRAY = lightGray;
-              public static final Color gray = new Color(128,128,128);
-              public static final Color GRAY = gray;
-              public static final Color darkGray = new Color(64,64,64);
-              public static final Color DARK_GRAY = darkGray;
-              public static final Color black = new Color(0,0,0);
-              public static final Color BLACK = black;
-              public static final Color red = new Color(255,0,0);
-              public static final Color RED = red;
-              public static final Color pink = new Color(255,175,175);
-              public static final Color PINK = pink;
-              public static final Color orange = new Color(255,200,0);
-              public static final Color ORANGE = orange;
-              public static final Color yellow = new Color(255,255,0);
-              public static final Color YELLOW = yellow;
-              public static final Color green = new Color(0,255,0);
-              public static final Color GREEN = green;
-              public static final Color magenta = new Color(255,0,255);
-              public static final Color MAGENTA = magenta;
-              public static final Color cyan = new Color(0,255,255);
-              public static final Color CYAN = cyan;
-              public static final Color blue = new Color(0,0,255);
-              public static final Color BLUE = blue;
+              public static Color getHSBColor(float h,float s,float b){ return new Color(HSBtoRGB(h,s,b)); }
+              public int hashCode(){ return value; }
+              public boolean equals(Object o){ return (o instanceof Color) && ((Color)o).value==value; }
+              public String toString(){ return "Color["+getRed()+","+getGreen()+","+getBlue()+"]"; }
+              public static final Color white=new Color(255,255,255), WHITE=white;
+              public static final Color lightGray=new Color(192,192,192), LIGHT_GRAY=lightGray;
+              public static final Color gray=new Color(128,128,128), GRAY=gray;
+              public static final Color darkGray=new Color(64,64,64), DARK_GRAY=darkGray;
+              public static final Color black=new Color(0,0,0), BLACK=black;
+              public static final Color red=new Color(255,0,0), RED=red;
+              public static final Color pink=new Color(255,175,175), PINK=pink;
+              public static final Color orange=new Color(255,200,0), ORANGE=orange;
+              public static final Color yellow=new Color(255,255,0), YELLOW=yellow;
+              public static final Color green=new Color(0,255,0), GREEN=green;
+              public static final Color magenta=new Color(255,0,255), MAGENTA=magenta;
+              public static final Color cyan=new Color(0,255,255), CYAN=cyan;
+              public static final Color blue=new Color(0,0,255), BLUE=blue;
           }
           '''
           S['java/awt/Point.java'] = r'''
           package java.awt;
           public class Point implements java.io.Serializable {
-              public int x, y;
-              public Point() {}
-              public Point(int x, int y) { this.x = x; this.y = y; }
-              public void setLocation(int x, int y) { this.x = x; this.y = y; }
-              public void move(int x, int y) { this.x = x; this.y = y; }
-              public double getX() { return x; }
-              public double getY() { return y; }
-              public String toString() { return "Point[" + x + "," + y + "]"; }
+              public int x,y;
+              public Point(){} public Point(int x,int y){this.x=x;this.y=y;}
+              public void setLocation(int x,int y){this.x=x;this.y=y;}
+              public void move(int x,int y){this.x=x;this.y=y;}
+              public double getX(){return x;} public double getY(){return y;}
+              public String toString(){return "Point["+x+","+y+"]";}
           }
           '''
           S['java/awt/Dimension.java'] = r'''
           package java.awt;
           public class Dimension implements java.io.Serializable {
-              public int width, height;
-              public Dimension() {}
-              public Dimension(int w, int h) { width = w; height = h; }
-              public void setSize(int w, int h) { width = w; height = h; }
-              public double getWidth() { return width; }
-              public double getHeight() { return height; }
-              public String toString() { return "Dimension[" + width + "x" + height + "]"; }
+              public int width,height;
+              public Dimension(){} public Dimension(int w,int h){width=w;height=h;}
+              public void setSize(int w,int h){width=w;height=h;}
+              public double getWidth(){return width;} public double getHeight(){return height;}
+              public String toString(){return "Dimension["+width+"x"+height+"]";}
           }
           '''
-          for p, t in S.items():
-              fp = '/tmp/stubs/src/' + p
-              os.makedirs(os.path.dirname(fp), exist_ok=True)
-              open(fp, 'w').write(t.lstrip('\n'))
-              print('stub', p)
+          for p,t in S.items():
+              fp='/tmp/stubs/src/'+p
+              os.makedirs(os.path.dirname(fp),exist_ok=True)
+              open(fp,'w').write(t.lstrip('\n'))
           PY
           javac --release 8 -nowarn -d /tmp/stubs/out $(find /tmp/stubs/src -name '*.java')
-          test -f /tmp/stubs/out/java/awt/Color.class
           jar cf /tmp/000-awt-stubs.jar -C /tmp/stubs/out .
-          ls -la /tmp/000-awt-stubs.jar
 
       - name: Download FFDec
         env:
@@ -407,65 +447,44 @@ jobs:
           curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/jindrapetrik/jpexs-decompiler/releases?per_page=30" -o /tmp/rels.json
-          if [ "$(jq -r 'type' /tmp/rels.json)" != "array" ]; then head -c 400 /tmp/rels.json; exit 1; fi
           URL=$(jq -r '[.[] | .assets[]? | select(.name|test("^ffdec.*\\.zip$")) | .browser_download_url][0] // empty' /tmp/rels.json)
-          [ -z "$URL" ] && URL=$(jq -r '[.[] | .assets[]? | select(.name|endswith(".zip")) | .browser_download_url][0] // empty' /tmp/rels.json)
           echo "asset: $URL"
           curl -fsSL --retry 3 "$URL" -o /tmp/ffdec.zip
           unzip -o -j /tmp/ffdec.zip '*.jar' -d /tmp/ffdec_raw
           cp /tmp/000-awt-stubs.jar /tmp/ffdec_raw/
-          ls -1 /tmp/ffdec_raw/*.jar | wc -l
 
       - name: Merge jars
         run: |
           python3 - <<'PY'
           import os, glob, zipfile
-          OUT = 'app/libs/ffdec-all.jar'
-          os.makedirs('app/libs', exist_ok=True)
+          OUT='app/libs/ffdec-all.jar'
+          os.makedirs('app/libs',exist_ok=True)
           for f in glob.glob('app/libs/*.jar'): os.remove(f)
-          jars = glob.glob('/tmp/ffdec_raw/*.jar')
+          jars=glob.glob('/tmp/ffdec_raw/*.jar')
           def rank(p):
-              n = os.path.basename(p).lower()
-              if n.startswith('000-'): return (0, n)
-              if n == 'ffdec_lib.jar': return (1, n)
-              if 'fix' in n: return (2, n)
-              return (3, n)
+              n=os.path.basename(p).lower()
+              if n.startswith('000-'): return (0,n)
+              if n=='ffdec_lib.jar': return (1,n)
+              if 'fix' in n: return (2,n)
+              return (3,n)
           jars.sort(key=rank)
-          seen = set(); kept = dup = 0
-          with zipfile.ZipFile(OUT, 'w', zipfile.ZIP_DEFLATED) as out:
+          seen=set(); kept=dup=0
+          with zipfile.ZipFile(OUT,'w',zipfile.ZIP_DEFLATED) as out:
               for j in jars:
                   with zipfile.ZipFile(j) as z:
                       for i in z.infolist():
-                          n = i.filename
+                          n=i.filename
                           if n.endswith('/'): continue
                           if n.startswith('META-INF/') and not n.startswith('META-INF/services/'): continue
-                          if os.path.basename(n) == 'module-info.class': continue
+                          if os.path.basename(n)=='module-info.class': continue
                           if n.startswith('kotlin/') or n.startswith('org/jetbrains/'): continue
-                          if n in seen: dup += 1; continue
-                          seen.add(n); out.writestr(n, z.read(n)); kept += 1
-          print('kept=%d dup=%d MB=%.1f' % (kept, dup, os.path.getsize(OUT)/1048576.0))
+                          if n in seen: dup+=1; continue
+                          seen.add(n); out.writestr(n,z.read(n)); kept+=1
+          print('kept=%d dup=%d MB=%.1f'%(kept,dup,os.path.getsize(OUT)/1048576.0))
           PY
-
-      - name: Dump API
-        if: always()
-        run: |
-          mkdir -p api
-          JAR=app/libs/ffdec-all.jar
-          unzip -Z1 "$JAR" | grep '\.class$' | sed 's#/#.#g; s#\.class$##' | sort > api/classes.txt
-          grep -E 'flash\.SWF$|abc\.ABC$|AVM2ConstantPool$|ClassPath$|ABCInputStream$|ABCContainerTag$|ScriptPack$|MethodBody$|MethodInfo$|InstanceInfo$|AVM2Code$|ASM3Parser$|AS3ScriptImporter$' api/classes.txt | head -40 > api/keys.txt || true
-          : > api/api.txt
-          while read -r c; do
-            echo "===== $c =====" >> api/api.txt
-            javap -classpath "$JAR" "$c" >> api/api.txt 2>&1 || true
-          done < api/keys.txt
 
       - run: gradle assembleDebug --no-daemon --stacktrace
 
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: ffdec-api
-          path: api/*.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

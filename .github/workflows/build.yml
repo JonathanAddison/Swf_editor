@@ -45,8 +45,8 @@ jobs:
                   applicationId = "org.dadash.swfeditor"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 3
-                  versionName = "0.3"
+                  versionCode = 4
+                  versionName = "0.4"
                   multiDexEnabled = true
               }
               compileOptions {
@@ -70,7 +70,7 @@ jobs:
           F['app/src/main/AndroidManifest.xml'] = r'''
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <application android:label="SWF Probe" android:largeHeap="true"
+              <application android:label="SWF Editor" android:largeHeap="true"
                   android:theme="@android:style/Theme.Material.Light">
                   <activity android:name=".MainActivity" android:exported="true"
                       android:configChanges="orientation|screenSize|keyboardHidden">
@@ -88,249 +88,299 @@ jobs:
           import android.app.Activity
           import android.content.Intent
           import android.os.Bundle
+          import android.text.Editable
+          import android.text.TextWatcher
           import android.util.Log
           import android.view.View
+          import android.widget.ArrayAdapter
           import android.widget.Button
+          import android.widget.EditText
+          import android.widget.FrameLayout
           import android.widget.LinearLayout
+          import android.widget.ListView
           import android.widget.ScrollView
           import android.widget.TextView
-          import java.io.ByteArrayOutputStream
-          import java.io.File
+          import java.io.ByteArrayInputStream
+          import java.io.InputStream
+          import java.io.StringReader
+
+          object G {
+              var swf: Any? = null
+              var packs: List<Any?> = emptyList()
+              var abcs: List<Any?> = emptyList()
+              var abc: Any? = null
+              var body: Any? = null
+              var trait: Any? = null
+              var name = "game.swf"
+              var labels: List<String> = emptyList()
+              var bodies: List<Any?> = emptyList()
+              var traits: List<Any?> = emptyList()
+              var strIdx: List<Int> = emptyList()
+              var strVal: List<String> = emptyList()
+
+              fun iv(o: Any, n: String, vararg a: Any?): Any? {
+                  val m = o.javaClass.methods.firstOrNull {
+                      it.name == n && it.parameterTypes.size == a.size
+                  } ?: throw NoSuchMethodException(o.javaClass.simpleName + "." + n + "/" + a.size)
+                  return m.invoke(o, *a)
+              }
+              fun f(o: Any, n: String): Any? = o.javaClass.getField(n).get(o)
+              fun fields(o: Any): String = o.javaClass.fields.joinToString(",") { it.name }
+          }
 
           class MainActivity : Activity() {
-              private lateinit var log: TextView
-              private lateinit var sc: ScrollView
-              private val sb = StringBuilder()
-              private var lf: File? = null
+              private lateinit var status: TextView
+              private lateinit var filter: EditText
+              private lateinit var box: FrameLayout
+              private lateinit var list: ListView
+              private lateinit var code: EditText
+              private lateinit var apply: Button
+              private var mode = "none"
+              private var all: List<String> = emptyList()
+              private var click: (Int) -> Unit = {}
 
-              fun emit(s: String) {
-                  val snap: String
-                  synchronized(sb) { sb.append(s).append('\n'); snap = sb.toString() }
-                  try { lf?.appendText(s + "\n") } catch (_: Throwable) {}
-                  runOnUiThread { log.text = snap; sc.post { sc.fullScroll(View.FOCUS_DOWN) } }
-              }
-
-              private fun bg(name: String, f: () -> Unit) {
-                  Thread({
-                      try { f() }
-                      catch (t: Throwable) { emit("FAIL " + name + " :: " + Log.getStackTraceString(t)) }
-                      emit("--- done: " + name + " ---")
-                  }, name).start()
-              }
+              private fun say(s: String) = runOnUiThread { status.text = s }
+              private fun bg(f: () -> Unit) = Thread {
+                  try { f() } catch (t: Throwable) { say("ERR " + Log.getStackTraceString(t)) }
+              }.start()
 
               override fun onCreate(b: Bundle?) {
                   super.onCreate(b)
-                  try {
-                      lf = File(getExternalFilesDir(null), "log.txt")
-                      lf?.writeText("")
-                  } catch (_: Throwable) {}
-
-                  Thread.setDefaultUncaughtExceptionHandler { t, e ->
-                      try { emit("UNCAUGHT[" + t.name + "] " + Log.getStackTraceString(e)) } catch (_: Throwable) {}
-                  }
-
                   val root = LinearLayout(this)
                   root.orientation = LinearLayout.VERTICAL
-                  root.setPadding(16, 16, 16, 16)
-                  log = TextView(this); log.textSize = 9f; log.setTextIsSelectable(true)
-                  sc = ScrollView(this); sc.addView(log)
+                  root.setPadding(12, 12, 12, 12)
 
-                  val b1 = Button(this); b1.text = "1) TEST (no file)"
-                  b1.setOnClickListener { bg("test") { Probe.classes { emit(it) } } }
+                  val bar = LinearLayout(this)
+                  bar.orientation = LinearLayout.HORIZONTAL
+                  fun mk(t: String, f: () -> Unit): Button {
+                      val b = Button(this); b.text = t; b.textSize = 11f
+                      b.setOnClickListener { f() }; bar.addView(b); return b
+                  }
+                  mk("OPEN") {
+                      val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                      i.addCategory(Intent.CATEGORY_OPENABLE); i.type = "*/*"
+                      startActivityForResult(i, 1)
+                  }
+                  mk("CLASSES") { showClasses() }
+                  mk("STRINGS") { showStrings() }
+                  mk("SAVE") {
+                      if (G.swf == null) { say("nothing open"); return@mk }
+                      val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                      i.addCategory(Intent.CATEGORY_OPENABLE); i.type = "*/*"
+                      i.putExtra(Intent.EXTRA_TITLE, G.name.removeSuffix(".swf") + "-mod.swf")
+                      startActivityForResult(i, 2)
+                  }
+                  root.addView(bar)
 
-                  val b2 = Button(this); b2.text = "2) PICK SWF"
-                  b2.setOnClickListener {
-                      emit("opening picker...")
-                      try {
-                          val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
-                          i.addCategory(Intent.CATEGORY_OPENABLE)
-                          i.type = "*/*"
-                          i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                          startActivityForResult(i, 1)
-                      } catch (t: Throwable) { emit("picker error: " + Log.getStackTraceString(t)) }
+                  status = TextView(this); status.textSize = 10f
+                  status.setTextIsSelectable(true)
+                  root.addView(status)
+
+                  filter = EditText(this); filter.hint = "filter / method name"
+                  filter.textSize = 12f
+                  filter.addTextChangedListener(object : TextWatcher {
+                      override fun afterTextChanged(s: Editable?) { refill() }
+                      override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                      override fun onTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                  })
+                  root.addView(filter)
+
+                  list = ListView(this)
+                  list.setOnItemClickListener { _, _, pos, _ ->
+                      val label = (list.adapter.getItem(pos) as String)
+                      val real = all.indexOf(label)
+                      if (real >= 0) click(real)
+                  }
+                  code = EditText(this); code.textSize = 11f
+                  code.setTypeface(android.graphics.Typeface.MONOSPACE)
+                  val sc = ScrollView(this); sc.addView(code)
+
+                  box = FrameLayout(this)
+                  box.addView(list); box.addView(sc)
+                  root.addView(box, LinearLayout.LayoutParams(-1, 0, 1f))
+
+                  apply = Button(this); apply.text = "APPLY CODE"
+                  apply.setOnClickListener { applyCode() }
+                  root.addView(apply)
+
+                  setContentView(root)
+                  listView()
+                  say("OPEN a .swf to start")
+              }
+
+              private fun listView() {
+                  box.getChildAt(0).visibility = View.VISIBLE
+                  box.getChildAt(1).visibility = View.GONE
+                  apply.visibility = View.GONE
+                  filter.visibility = View.VISIBLE
+              }
+              private fun codeView() {
+                  box.getChildAt(0).visibility = View.GONE
+                  box.getChildAt(1).visibility = View.VISIBLE
+                  apply.visibility = View.VISIBLE
+                  filter.visibility = View.GONE
+              }
+              private fun refill() {
+                  val q = filter.text.toString().lowercase()
+                  val shown = if (q.isEmpty()) all else all.filter { it.lowercase().contains(q) }
+                  list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, shown)
+              }
+
+              private fun showClasses() {
+                  if (G.swf == null) { say("open a file first"); return }
+                  mode = "classes"; listView()
+                  all = G.packs.map { p -> try { G.iv(p!!, "getClassPath").toString() } catch (t: Throwable) { "?" } }
+                  click = { i -> openClass(i) }
+                  refill(); say("classes: " + all.size)
+              }
+
+              private fun openClass(i: Int) = bg {
+                  val pk = G.packs[i]!!
+                  val abc = G.f(pk, "abc")!!
+                  G.abc = abc
+                  val cp = G.iv(pk, "getClassPath")!!
+                  val cls = G.f(cp, "className") as String
+                  val labels = ArrayList<String>()
+                  val bodies = ArrayList<Any?>()
+                  val traits = ArrayList<Any?>()
+
+                  try {
+                      val ii = G.iv(abc, "findBodyInstanceInitializerByClass", cls)
+                      if (ii != null) { labels.add("<init> (constructor)"); bodies.add(ii); traits.add(null) }
+                  } catch (_: Throwable) {}
+                  try {
+                      val ci = G.iv(abc, "findBodyClassInitializerByClass", cls)
+                      if (ci != null) { labels.add("<clinit> (static)"); bodies.add(ci); traits.add(null) }
+                  } catch (_: Throwable) {}
+
+                  var dbg = ""
+                  try {
+                      val pub = G.iv(pk, "getPublicTrait")
+                      var classi = -1
+                      if (pub != null) {
+                          for (fn in listOf("classi", "class_index")) {
+                              try { classi = G.f(pub, fn) as Int; break } catch (_: Throwable) {}
+                          }
+                      }
+                      if (classi < 0) classi = G.iv(abc, "findClassByName", cls) as Int
+                      val inst = (G.f(abc, "instance_info") as List<*>)[classi]!!
+                      val tr = G.f(inst, "instance_traits")!!
+                      dbg = "Traits fields: " + G.fields(tr)
+                      val tl = G.f(tr, "traits") as List<*>
+                      val cp2 = G.f(abc, "constants")!!
+                      for (t in tl) {
+                          if (t == null) continue
+                          val nm = try {
+                              G.iv(cp2, "multinameToString", G.f(t, "name_index") as Int) as String
+                          } catch (_: Throwable) { "?" }
+                          var mi = -1
+                          for (fn in listOf("method_info", "method_index")) {
+                              try { mi = G.f(t, fn) as Int; break } catch (_: Throwable) {}
+                          }
+                          if (mi >= 0) {
+                              val b = try { G.iv(abc, "findBody", mi) } catch (_: Throwable) { null }
+                              if (b != null) { labels.add(nm); bodies.add(b); traits.add(t) }
+                          } else {
+                              labels.add("$nm  [slot/const]")
+                              bodies.add(null); traits.add(t)
+                          }
+                      }
+                  } catch (t: Throwable) {
+                      dbg = "trait walk failed: " + t.javaClass.simpleName + ": " + t.message
                   }
 
-                  root.addView(b1); root.addView(b2); root.addView(sc)
-                  setContentView(root)
-                  emit("app started")
-                  emit("log file: " + (lf?.absolutePath ?: "none"))
+                  G.labels = labels; G.bodies = bodies; G.traits = traits
+                  runOnUiThread {
+                      mode = "methods"; listView()
+                      all = labels; click = { k -> openMethod(k) }
+                      refill()
+                      say(cls + "  methods=" + labels.size + "\n" + dbg)
+                  }
+              }
+
+              private fun openMethod(k: Int) = bg {
+                  val b = G.bodies[k]
+                  if (b == null) { say("not a method body"); return@bg }
+                  G.body = b; G.trait = G.traits[k]
+                  val c = G.iv(b, "getCode")!!
+                  val asm = G.iv(c, "toASMSource", G.abc!!) as String
+                  runOnUiThread { codeView(); code.setText(asm); say(G.labels[k]) }
+              }
+
+              private fun applyCode() = bg {
+                  val b = G.body ?: run { say("no body"); return@bg }
+                  val abc = G.abc!!
+                  val miIdx = G.f(b, "method_info") as Int
+                  val mi = (G.f(abc, "method_info") as List<*>)[miIdx]!!
+                  val pc = Class.forName("com.jpexs.decompiler.flash.abc.avm2.parser.pcode.ASM3Parser")
+                  val m = pc.methods.first { it.name == "parse" && it.parameterTypes.size == 5 }
+                  val newCode = m.invoke(null, abc, StringReader(code.text.toString()), G.trait, b, mi)
+                  G.iv(b, "setCode", newCode)
+                  try { G.iv(b, "setModified") } catch (_: Throwable) {}
+                  try { G.iv(abc, "clearAllCaches") } catch (_: Throwable) {}
+                  try { G.iv(G.swf!!, "setModified", true) } catch (_: Throwable) {}
+                  say("APPLIED. now press SAVE")
+              }
+
+              private fun showStrings() {
+                  if (G.abcs.isEmpty()) { say("open a file first"); return }
+                  bg {
+                      val abc = G.abcs[0]!!
+                      G.abc = abc
+                      val cp = G.f(abc, "constants")!!
+                      val n = G.iv(cp, "getStringCount") as Int
+                      val idx = ArrayList<Int>(); val vals = ArrayList<String>()
+                      for (i in 1 until n) {
+                          val s = try { G.iv(cp, "getString", i) as String } catch (_: Throwable) { "" }
+                          idx.add(i); vals.add(s)
+                      }
+                      G.strIdx = idx; G.strVal = vals
+                      runOnUiThread {
+                          mode = "strings"; listView()
+                          all = vals.mapIndexed { k, v -> idx[k].toString() + ": " + v }
+                          click = { k -> editString(k) }
+                          refill(); say("strings: " + vals.size + "  (tap to edit)")
+                      }
+                  }
+              }
+
+              private fun editString(k: Int) {
+                  mode = "string1"; codeView()
+                  code.setText(G.strVal[k])
+                  G.body = null
+                  apply.text = "APPLY STRING"
+                  apply.setOnClickListener {
+                      bg {
+                          val cp = G.f(G.abc!!, "constants")!!
+                          G.iv(cp, "setString", G.strIdx[k], code.text.toString())
+                          try { G.iv(G.swf!!, "setModified", true) } catch (_: Throwable) {}
+                          say("string " + G.strIdx[k] + " changed. SAVE when done.")
+                      }
+                  }
+                  say("editing string #" + G.strIdx[k])
               }
 
               override fun onActivityResult(req: Int, res: Int, data: Intent?) {
                   super.onActivityResult(req, res, data)
-                  emit("onActivityResult req=" + req + " res=" + res + " uri=" + data?.data)
-                  if (req != 1 || res != RESULT_OK) { emit("picker cancelled"); return }
-                  val uri = data?.data ?: run { emit("uri null"); return }
-                  bg("read+probe") {
-                      emit("opening stream...")
-                      val ins = contentResolver.openInputStream(uri)
-                      if (ins == null) { emit("stream is NULL"); return@bg }
-                      val bos = ByteArrayOutputStream()
-                      val buf = ByteArray(65536)
-                      var total = 0
-                      while (true) {
-                          val n = ins.read(buf)
-                          if (n <= 0) break
-                          bos.write(buf, 0, n); total += n
-                          if (total % 4194304 < 65536) emit("read " + total + " bytes")
-                      }
-                      ins.close()
-                      val bytes = bos.toByteArray()
-                      emit("file size = " + bytes.size)
-                      val head = bytes.take(8).joinToString(" ") { String.format("%02X", it) }
-                      emit("header hex = " + head)
-                      emit("signature = " + String(bytes, 0, minOf(3, bytes.size), Charsets.US_ASCII))
-                      Probe.classes { emit(it) }
-                      Probe.swf(bytes) { emit(it) }
-                      Probe.abcDirect(bytes) { emit(it) }
-                  }
-              }
-          }
-          '''
-          F['app/src/main/java/org/dadash/swfeditor/Probe.kt'] = r'''
-          package org.dadash.swfeditor
-
-          import android.util.Log
-          import java.io.ByteArrayInputStream
-          import java.io.InputStream
-          import java.util.zip.Inflater
-
-          object Probe {
-              private fun st(name: String, e: (String) -> Unit, f: () -> Unit) {
-                  e("")
-                  e("--- $name ---")
-                  try { f() } catch (t: Throwable) {
-                      e("FAIL $name :: " + t.javaClass.name + ": " + t.message)
-                      e(Log.getStackTraceString(t))
-                  }
-              }
-
-              fun classes(e: (String) -> Unit) {
-                  st("awt stubs", e) {
-                      for (n in listOf("java.awt.Color", "java.awt.Point", "java.awt.Dimension")) {
-                          try { Class.forName(n); e("ok   $n") }
-                          catch (t: Throwable) { e("miss $n (" + t.javaClass.simpleName + ": " + t.message + ")") }
-                      }
-                  }
-                  st("ffdec classes", e) {
-                      for (n in listOf(
-                          "com.jpexs.decompiler.flash.SWF",
-                          "com.jpexs.decompiler.flash.abc.ABC",
-                          "com.jpexs.decompiler.flash.abc.ABCInputStream",
-                          "com.jpexs.decompiler.flash.abc.avm2.AVM2ConstantPool",
-                          "com.jpexs.helpers.MemoryInputStream",
-                          "com.jpexs.decompiler.flash.abc.types.MethodBody"
-                      )) {
-                          try {
-                              val c = Class.forName(n)
-                              e("ok   $n")
-                              for (ct in c.constructors.take(8))
-                                  e("     ctor(" + ct.parameterTypes.joinToString(",") { it.simpleName } + ")")
-                          } catch (t: Throwable) { e("miss $n -> " + t.javaClass.simpleName + ": " + t.message) }
-                      }
-                  }
-              }
-
-              fun swf(bytes: ByteArray, e: (String) -> Unit) {
-                  var swf: Any? = null
-                  st("open SWF", e) {
+                  if (res != RESULT_OK) return
+                  val uri = data?.data ?: return
+                  if (req == 1) bg {
+                      say("reading...")
+                      val bytes = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+                      G.name = uri.lastPathSegment?.substringAfterLast('/') ?: "game.swf"
                       val c = Class.forName("com.jpexs.decompiler.flash.SWF")
                       val ct = c.getConstructor(InputStream::class.java, java.lang.Boolean.TYPE)
-                      swf = ct.newInstance(ByteArrayInputStream(bytes), true)
-                      e("opened ok")
+                      G.swf = ct.newInstance(ByteArrayInputStream(bytes), true)
+                      G.packs = G.iv(G.swf!!, "getAS3Packs") as List<Any?>
+                      val tags = G.iv(G.swf!!, "getAbcList") as List<Any?>
+                      G.abcs = tags.map { G.iv(it!!, "getABC") }
+                      say("opened " + G.name + "  classes=" + G.packs.size + "  abc=" + G.abcs.size)
+                      runOnUiThread { apply.text = "APPLY CODE"; apply.setOnClickListener { applyCode() }; showClasses() }
                   }
-                  val s = swf ?: return
-                  st("header", e) {
-                      val c = s.javaClass
-                      e("version=" + c.getField("version").get(s))
-                      e("frameCount=" + c.getField("frameCount").get(s))
-                      e("isAS3=" + c.getMethod("isAS3").invoke(s))
-                      e("documentClass=" + c.getMethod("getDocumentClass").invoke(s))
-                  }
-                  st("class tree", e) {
-                      val packs = s.javaClass.getMethod("getAS3Packs").invoke(s) as List<*>
-                      e("count=" + packs.size)
-                      for (pk in packs.take(60)) {
-                          if (pk == null) continue
-                          e("  " + pk.javaClass.getMethod("getClassPath").invoke(pk))
-                      }
-                  }
-              }
-
-              /** مسیر جایگزین: بدون کلاس SWF، مستقیم ABC */
-              fun abcDirect(bytes: ByteArray, e: (String) -> Unit) {
-                  st("manual container", e) {
-                      val sig = String(bytes, 0, 3, Charsets.US_ASCII)
-                      e("sig=$sig")
-                      if (sig != "FWS" && sig != "CWS") { e("ZWS یا ناشناخته - این مسیر فعلاً رد می‌شود"); return@st }
-                      val body: ByteArray = if (sig == "FWS") bytes.copyOfRange(8, bytes.size) else {
-                          val inf = Inflater(); inf.setInput(bytes, 8, bytes.size - 8)
-                          val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(65536)
-                          while (!inf.finished()) { val n = inf.inflate(buf); if (n == 0) break; out.write(buf, 0, n) }
-                          inf.end(); out.toByteArray()
-                      }
-                      e("body=" + body.size)
-                      var p = (5 + 4 * ((body[0].toInt() and 0xFF) shr 3) + 7) / 8 + 4
-                      var found = 0
-                      while (p + 2 <= body.size && found < 3) {
-                          val h = (body[p].toInt() and 0xFF) or ((body[p+1].toInt() and 0xFF) shl 8); p += 2
-                          val code = h shr 6; var len = h and 0x3F
-                          if (len == 0x3F) {
-                              len = (body[p].toInt() and 0xFF) or ((body[p+1].toInt() and 0xFF) shl 8) or
-                                    ((body[p+2].toInt() and 0xFF) shl 16) or ((body[p+3].toInt() and 0xFF) shl 24)
-                              p += 4
-                          }
-                          if (code == 82 || code == 72) {
-                              var off = p
-                              val end = p + len
-                              // پیدا کردن شروع ABC با آزمون minor/major
-                              val cands = mutableListOf(p, p + 4)
-                              var z = p + 4
-                              while (z < end && body[z] != 0.toByte()) z++
-                              if (z < end) cands.add(z + 1)
-                              for (c0 in cands) {
-                                  if (c0 + 4 > end) continue
-                                  val mi = (body[c0].toInt() and 0xFF) or ((body[c0+1].toInt() and 0xFF) shl 8)
-                                  val ma = (body[c0+2].toInt() and 0xFF) or ((body[c0+3].toInt() and 0xFF) shl 8)
-                                  if (ma in 45..55 && mi in 0..30) { off = c0; break }
-                              }
-                              val abcBytes = body.copyOfRange(off, end)
-                              e("tag $code  abcOffset=$off  abcSize=${abcBytes.size}")
-                              tryAbc(abcBytes, e)
-                              found++
-                          }
-                          p += len
-                      }
-                      if (found == 0) e("هیچ تگ DoABC پیدا نشد")
-                  }
-              }
-
-              private fun tryAbc(abcBytes: ByteArray, e: (String) -> Unit) {
-                  try {
-                      val mis = Class.forName("com.jpexs.helpers.MemoryInputStream")
-                      val mem = try { mis.getConstructor(ByteArray::class.java).newInstance(abcBytes) }
-                                catch (_: Throwable) { mis.getConstructor(InputStream::class.java).newInstance(ByteArrayInputStream(abcBytes)) }
-                      val ais = Class.forName("com.jpexs.decompiler.flash.abc.ABCInputStream")
-                          .getConstructor(mis).newInstance(mem)
-                      val ac = Class.forName("com.jpexs.decompiler.flash.abc.ABC")
-                      val swfC = Class.forName("com.jpexs.decompiler.flash.SWF")
-                      val tagC = Class.forName("com.jpexs.decompiler.flash.tags.ABCContainerTag")
-                      val abc = ac.getConstructor(
-                          Class.forName("com.jpexs.decompiler.flash.abc.ABCInputStream"), swfC, tagC
-                      ).newInstance(ais, null, null)
-                      e("ABC parsed OK")
-                      val ii = ac.getField("instance_info").get(abc) as List<*>
-                      val mi2 = ac.getField("method_info").get(abc) as List<*>
-                      val bd = ac.getField("bodies").get(abc) as List<*>
-                      e("classes=" + ii.size + " methods=" + mi2.size + " bodies=" + bd.size)
-                      val cp = ac.getField("constants").get(abc)
-                      val cnt = cp.javaClass.getMethod("getStringCount").invoke(cp) as Int
-                      e("strings=" + cnt)
-                      for (i in 1..minOf(cnt - 1, 25))
-                          e("  s$i=" + cp.javaClass.getMethod("getString", Integer.TYPE).invoke(cp, i))
-                  } catch (t: Throwable) {
-                      e("tryAbc FAIL :: " + t.javaClass.name + ": " + t.message)
-                      e(Log.getStackTraceString(t))
+                  if (req == 2) bg {
+                      say("saving...")
+                      contentResolver.openOutputStream(uri)!!.use { G.iv(G.swf!!, "saveTo", it) }
+                      say("SAVED -> " + uri.lastPathSegment)
                   }
               }
           }
@@ -483,11 +533,33 @@ jobs:
           print('kept=%d dup=%d MB=%.1f'%(kept,dup,os.path.getsize(OUT)/1048576.0))
           PY
 
+      - name: Dump traits API
+        if: always()
+        run: |
+          mkdir -p api
+          JAR=app/libs/ffdec-all.jar
+          : > api/traits.txt
+          for c in \
+            com.jpexs.decompiler.flash.abc.types.traits.Traits \
+            com.jpexs.decompiler.flash.abc.types.traits.Trait \
+            com.jpexs.decompiler.flash.abc.types.traits.TraitClass \
+            com.jpexs.decompiler.flash.abc.types.traits.TraitMethodGetterSetter \
+            com.jpexs.decompiler.flash.abc.types.traits.TraitSlotConst \
+            com.jpexs.decompiler.flash.abc.types.ClassInfo \
+            com.jpexs.decompiler.flash.abc.types.ScriptInfo \
+            com.jpexs.decompiler.flash.abc.types.Multiname ; do
+            echo "===== $c =====" >> api/traits.txt
+            javap -classpath "$JAR" "$c" >> api/traits.txt 2>&1 || true
+          done
+
       - run: gradle assembleDebug --no-daemon --stacktrace
 
       - uses: actions/upload-artifact@v4
         if: always()
+        with: { name: traits-api, path: api/*.txt }
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: swf-probe-debug
+          name: swf-editor-debug
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: warn

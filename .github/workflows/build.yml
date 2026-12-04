@@ -12,7 +12,13 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: '8.9' }
 
-      - name: Write project
+      - name: Clean old sources
+        run: |
+          rm -rf app/src/main/java
+          mkdir -p app/src/main/java/org/dadash/swfeditor
+          find app/src -name '*.kt' -delete 2>/dev/null || true
+
+      - name: Write project files
         run: |
           python3 - <<'PY'
           import os
@@ -45,8 +51,8 @@ jobs:
                   applicationId = "org.dadash.swfeditor"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 5
-                  versionName = "1.0"
+                  versionCode = 6
+                  versionName = "2.0"
                   multiDexEnabled = true
               }
               compileOptions {
@@ -70,11 +76,11 @@ jobs:
           F['app/src/main/AndroidManifest.xml'] = r'''
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <application android:label="SWF Studio" android:largeHeap="true"
+              <application android:label="SWF Editor" android:largeHeap="true"
                   android:theme="@android:style/Theme.Material.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true"
-                      android:windowSoftInputMode="adjustResize"
-                      android:configChanges="orientation|screenSize|keyboardHidden|screenLayout">
+                      android:configChanges="orientation|screenSize|keyboardHidden"
+                      android:windowSoftInputMode="adjustResize">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN" />
                           <category android:name="android.intent.category.LAUNCHER" />
@@ -88,142 +94,41 @@ jobs:
           package org.dadash.swfeditor
 
           import android.content.Context
-          import android.content.res.ColorStateList
-          import android.graphics.*
-          import android.graphics.drawable.*
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
           import android.util.TypedValue
-          import android.view.View
-          import android.widget.TextView
 
-          object P {
-              val bg      = 0xFF0A0D12.toInt()
-              val bg2     = 0xFF0F131A.toInt()
-              val surface = 0xFF151A23.toInt()
-              val elev    = 0xFF1C232E.toInt()
-              val elev2   = 0xFF242D3A.toInt()
-              val line    = 0xFF27313F.toInt()
-              val txt     = 0xFFE8EFF7.toInt()
-              val txt2    = 0xFF9AA9BE.toInt()
-              val txt3    = 0xFF5F7089.toInt()
-              var accent  = 0xFFFF8A3D.toInt()
-              var accent2 = 0xFFFFC08A.toInt()
-              val cyan    = 0xFF5EE7DF.toInt()
-              val magenta = 0xFFFF6AC1.toInt()
-              val green   = 0xFF9BE564.toInt()
-              val amber   = 0xFFFFD166.toInt()
-              val blue    = 0xFF61AFEF.toInt()
-              val violet  = 0xFFC792EA.toInt()
-              val red     = 0xFFFF6B6B.toInt()
-              val themes = arrayOf(
-                  intArrayOf(0xFFFF8A3D.toInt(), 0xFFFFC08A.toInt()),
-                  intArrayOf(0xFF5EE7DF.toInt(), 0xFF9BF3EE.toInt()),
-                  intArrayOf(0xFFFF6AC1.toInt(), 0xFFFFA3DA.toInt()))
+          object T {
+              val bg = Color.parseColor("#0D1117")
+              val surface = Color.parseColor("#161B22")
+              val card = Color.parseColor("#1C2128")
+              val line = Color.parseColor("#30363D")
+              val accent = Color.parseColor("#58A6FF")
+              val ok = Color.parseColor("#3FB950")
+              val warn = Color.parseColor("#D29922")
+              val err = Color.parseColor("#F85149")
+              val txt = Color.parseColor("#E6EDF3")
+              val txt2 = Color.parseColor("#8B949E")
+              val txt3 = Color.parseColor("#6E7681")
+              val cOp = Color.parseColor("#FF7B72")
+              val cNum = Color.parseColor("#79C0FF")
+              val cStr = Color.parseColor("#A5D6FF")
+              val cName = Color.parseColor("#D2A8FF")
+              val cCmt = Color.parseColor("#6E7681")
+              val cLbl = Color.parseColor("#3FB950")
+              val cTxt = Color.parseColor("#C9D1D9")
+              val hit = Color.parseColor("#3A2E00")
+              val hitNow = Color.parseColor("#8A6100")
           }
 
           fun Context.dp(v: Int): Int =
-              TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt().coerceAtLeast(1)
+              TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
-          fun round(color: Int, r: Float, stroke: Int = 0, sw: Int = 0): GradientDrawable {
+          fun round(color: Int, radius: Float): GradientDrawable {
               val d = GradientDrawable()
-              d.shape = GradientDrawable.RECTANGLE
-              d.cornerRadius = r
               d.setColor(color)
-              if (sw > 0) d.setStroke(sw, stroke)
+              d.cornerRadius = radius
               return d
-          }
-
-          fun ripple(content: Drawable, ctx: Context): Drawable =
-              RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), content, null)
-
-          fun grad(c1: Int, c2: Int, r: Float, horizontal: Boolean = true): GradientDrawable {
-              val d = GradientDrawable()
-              d.shape = GradientDrawable.RECTANGLE
-              d.cornerRadius = r
-              d.orientation = if (horizontal) GradientDrawable.Orientation.LEFT_RIGHT else GradientDrawable.Orientation.TOP_BOTTOM
-              d.colors = intArrayOf(c1, c2)
-              return d
-          }
-
-          fun label(ctx: Context, s: String, sp: Float, col: Int, bold: Boolean = false, mono: Boolean = false): TextView {
-              val t = TextView(ctx)
-              t.text = s
-              t.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
-              t.setTextColor(col)
-              t.includeFontPadding = false
-              t.typeface = when {
-                  mono -> Typeface.MONOSPACE
-                  bold -> Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                  else -> Typeface.create("sans-serif", Typeface.NORMAL)
-              }
-              return t
-          }
-
-          class Icon(ctx: Context, private val name: String, var col: Int = P.txt2, private var sw: Float = 1.9f) : View(ctx) {
-              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-              fun tint(c: Int) { col = c; invalidate() }
-              override fun onDraw(c: Canvas) {
-                  val sc = minOf(width, height) / 24f
-                  if (sc <= 0f) return
-                  c.save()
-                  c.translate((width - 24 * sc) / 2f, (height - 24 * sc) / 2f)
-                  c.scale(sc, sc)
-                  p.color = col; p.strokeWidth = sw
-                  p.style = Paint.Style.STROKE
-                  p.strokeCap = Paint.Cap.ROUND; p.strokeJoin = Paint.Join.ROUND
-                  when (name) {
-                      "search" -> { c.drawCircle(10.5f, 10.5f, 6.4f, p); c.drawLine(15.2f, 15.2f, 20f, 20f, p) }
-                      "save" -> { c.drawLine(12f, 3.5f, 12f, 14.5f, p); c.drawLine(7.6f, 10.2f, 12f, 14.6f, p); c.drawLine(16.4f, 10.2f, 12f, 14.6f, p); c.drawLine(4.5f, 19.5f, 19.5f, 19.5f, p) }
-                      "menu" -> { for (i in 0..2) c.drawLine(4f, 7f + i * 5f, 20f, 7f + i * 5f, p) }
-                      "close" -> { c.drawLine(6.5f, 6.5f, 17.5f, 17.5f, p); c.drawLine(17.5f, 6.5f, 6.5f, 17.5f, p) }
-                      "back" -> { c.drawLine(15f, 5f, 8f, 12f, p); c.drawLine(8f, 12f, 15f, 19f, p) }
-                      "chev" -> { c.drawLine(9.5f, 6f, 15.5f, 12f, p); c.drawLine(15.5f, 12f, 9.5f, 18f, p) }
-                      "down" -> { c.drawLine(6f, 9.5f, 12f, 15.5f, p); c.drawLine(12f, 15.5f, 18f, 9.5f, p) }
-                      "folder" -> { val q = Path(); q.moveTo(3f, 6.5f); q.lineTo(9f, 6.5f); q.lineTo(11f, 9.5f); q.lineTo(21f, 9.5f); q.lineTo(21f, 18.5f); q.lineTo(3f, 18.5f); q.close(); c.drawPath(q, p) }
-                      "edit" -> { c.drawLine(4f, 20f, 8.2f, 18.8f, p); c.drawLine(8.2f, 18.8f, 19f, 8f, p); c.drawLine(19f, 8f, 16f, 5f, p); c.drawLine(16f, 5f, 5.2f, 15.8f, p); c.drawLine(5.2f, 15.8f, 4f, 20f, p) }
-                      "check" -> { c.drawLine(5f, 12.5f, 10f, 17.5f, p); c.drawLine(10f, 17.5f, 19f, 6.5f, p) }
-                      "prev" -> { c.drawLine(6f, 14.5f, 12f, 8.5f, p); c.drawLine(12f, 8.5f, 18f, 14.5f, p) }
-                      "next" -> { c.drawLine(6f, 9.5f, 12f, 15.5f, p); c.drawLine(12f, 15.5f, 18f, 9.5f, p) }
-                      "refresh" -> { c.drawArc(RectF(5f, 5f, 19f, 19f), 45f, 285f, false, p); c.drawLine(19f, 5.5f, 19f, 10f, p); c.drawLine(19f, 10f, 14.5f, 10f, p) }
-                      "copy" -> { c.drawRoundRect(RectF(8f, 3f, 20f, 15f), 2f, 2f, p); c.drawRoundRect(RectF(4f, 8f, 16f, 21f), 2f, 2f, p) }
-                      "bolt" -> { val q = Path(); q.moveTo(13.5f, 3f); q.lineTo(6f, 13.5f); q.lineTo(11f, 13.5f); q.lineTo(10f, 21f); q.lineTo(18f, 10.5f); q.lineTo(13f, 10.5f); q.close(); p.style = Paint.Style.FILL; c.drawPath(q, p) }
-                      "file" -> { c.drawRoundRect(RectF(5f, 3f, 19f, 21f), 2f, 2f, p); c.drawLine(8f, 8f, 16f, 8f, p); c.drawLine(8f, 12f, 16f, 12f, p); c.drawLine(8f, 16f, 13f, 16f, p) }
-                      "info" -> { c.drawCircle(12f, 12f, 8.4f, p); c.drawLine(12f, 11f, 12f, 16.5f, p); p.style = Paint.Style.FILL; c.drawCircle(12f, 7.9f, 1.1f, p) }
-                      "trash" -> { c.drawLine(4f, 7f, 20f, 7f, p); c.drawLine(9f, 7f, 9f, 4f, p); c.drawLine(15f, 7f, 15f, 4f, p); c.drawLine(9f, 4f, 15f, 4f, p); c.drawRoundRect(RectF(6f, 7f, 18f, 21f), 2f, 2f, p) }
-                      "tree" -> { c.drawLine(5f, 5f, 5f, 19f, p); c.drawLine(5f, 9f, 12f, 9f, p); c.drawLine(5f, 16f, 12f, 16f, p); c.drawRoundRect(RectF(12f, 6f, 20f, 12f), 1.5f, 1.5f, p); c.drawRoundRect(RectF(12f, 13f, 20f, 19f), 1.5f, 1.5f, p) }
-                      "wrap" -> { c.drawLine(4f, 7f, 20f, 7f, p); c.drawLine(4f, 12f, 16f, 12f, p); c.drawArc(RectF(13f, 12f, 20f, 18f), 270f, 180f, false, p); c.drawLine(16.5f, 18f, 4f, 18f, p); c.drawLine(7f, 15.5f, 4f, 18f, p); c.drawLine(7f, 20.5f, 4f, 18f, p) }
-                      "hash" -> { c.drawLine(9f, 4f, 7f, 20f, p); c.drawLine(16f, 4f, 14f, 20f, p); c.drawLine(4f, 9f, 20f, 9f, p); c.drawLine(4f, 15f, 20f, 15f, p) }
-                      "palette" -> { c.drawCircle(12f, 12f, 8.4f, p); p.style = Paint.Style.FILL; c.drawCircle(9f, 9.5f, 1.3f, p); c.drawCircle(15f, 9.5f, 1.3f, p); c.drawCircle(9.5f, 15f, 1.3f, p) }
-                  }
-                  c.restore()
-              }
-          }
-
-          class Badge(ctx: Context, letter: String, col: Int) : TextView(ctx) {
-              init {
-                  text = letter
-                  setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
-                  setTextColor(col)
-                  typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                  gravity = android.view.Gravity.CENTER
-                  includeFontPadding = false
-                  background = round(0x22FFFFFF and col or 0x18000000, ctx.dp(5).toFloat(), col and 0x55FFFFFF, ctx.dp(1))
-                  val s = ctx.dp(18); layoutParams = android.widget.LinearLayout.LayoutParams(s, s)
-              }
-          }
-
-          class VBar(ctx: Context) : View(ctx) {
-              var frac = 0f; var ext = 1f
-              private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-              fun set(f: Float, e: Float) { frac = f; ext = e.coerceIn(0.03f, 1f); invalidate() }
-              override fun onDraw(c: Canvas) {
-                  if (ext >= 0.999f) return
-                  val w = width.toFloat()
-                  p.color = 0x14FFFFFF; c.drawRoundRect(RectF(w * 0.25f, 0f, w * 0.75f, height.toFloat()), w, w, p)
-                  val h = height * ext
-                  val y = (height - h) * frac.coerceIn(0f, 1f)
-                  p.color = P.accent and 0x99FFFFFF
-                  c.drawRoundRect(RectF(w * 0.15f, y, w * 0.85f, y + h), w, w, p)
-              }
           }
           '''
 
@@ -232,495 +137,311 @@ jobs:
 
           import java.io.ByteArrayInputStream
           import java.io.InputStream
+          import java.io.OutputStream
           import java.io.StringReader
-          import java.util.concurrent.Executors
-          import java.util.concurrent.atomic.AtomicInteger
 
-          fun Any.fld(n: String): Any? = javaClass.getField(n).get(this)
-          fun Any.ifld(n: String): Int = javaClass.getField(n).getInt(this)
-          fun Any.call(n: String, vararg a: Any?): Any? {
-              val m = javaClass.methods.firstOrNull { it.name == n && it.parameterTypes.size == a.size }
-                  ?: throw NoSuchMethodException(javaClass.simpleName + "." + n + "/" + a.size)
-              return m.invoke(this, *a)
-          }
+          data class Cls(val full: String, val simple: String, val pkg: String, val pack: Any)
+          data class Mth(val label: String, val abc: Any, val body: Any, val trait: Any?, val mi: Int)
+          data class Idx(val cls: String, val label: String, val m: Mth)
+          data class Hit(val cls: String, val label: String, val line: Int, val text: String, val m: Mth)
 
-          class Cls(val full: String, val pkg: String, val name: String) {
-              val methods = ArrayList<Mth>()
-          }
-
-          class Mth(val abc: Any, val body: Any, val owner: String, val name: String,
-                    val kind: String, val trait: Any?, val mi: Int) {
-              var text: String? = null
-              var dirty = false
-              fun title(): String = if (name.isEmpty()) "method_$mi" else name
-          }
-
-          class Hit(val m: Mth, val line: Int, val snippet: String)
-          class SHit(val idx: Int, val value: String)
-
-          object Engine {
+          object E {
               var swf: Any? = null
-              var abcs: List<Any> = emptyList()
-              var classes: List<Cls> = emptyList()
-              var methods: List<Mth> = emptyList()
-              var strings: List<SHit> = emptyList()
-              var docClass = ""
-              var version = 0
-              var compression = ""
-              var fileName = "untitled.swf"
-              var edits = 0
-              val pool = Executors.newSingleThreadExecutor()
-              val gen = AtomicInteger(0)
-              @Volatile var cancel = false
-              var indexedCount = 0
-              val diag = StringBuilder()
+              var name = "file.swf"
+              val abcs = ArrayList<Any>()
+              val packs = ArrayList<Any>()
+              val index = ArrayList<Idx>()
+              private val cache = HashMap<Int, String>()
+              private var clsList: List<Cls>? = null
+              var diag = ""
 
-              fun reset() {
-                  cancel = true; gen.incrementAndGet()
-                  swf = null; abcs = emptyList(); classes = emptyList(); methods = emptyList()
-                  strings = emptyList(); edits = 0; indexedCount = 0; diag.setLength(0)
+              private fun box(c: Class<*>): Class<*> = when (c.name) {
+                  "int" -> java.lang.Integer::class.java
+                  "boolean" -> java.lang.Boolean::class.java
+                  "long" -> java.lang.Long::class.java
+                  "double" -> java.lang.Double::class.java
+                  "float" -> java.lang.Float::class.java
+                  "short" -> java.lang.Short::class.java
+                  "byte" -> java.lang.Byte::class.java
+                  else -> c
               }
 
-              private fun traitsOf(holder: Any): List<*> {
-                  for (n in arrayOf("instance_traits", "class_traits", "traits")) {
-                      try { val v = holder.fld(n); if (v != null) return listInside(v) } catch (_: Throwable) {}
+              fun m(o: Any, n: String, vararg a: Any?): Any? {
+                  val cs = o.javaClass.methods.filter { it.name == n && it.parameterTypes.size == a.size }
+                  if (cs.isEmpty()) throw NoSuchMethodException(o.javaClass.simpleName + "." + n + "/" + a.size)
+                  val best = cs.firstOrNull { mm ->
+                      mm.parameterTypes.indices.all { k ->
+                          val v = a[k]
+                          if (v == null) !mm.parameterTypes[k].isPrimitive
+                          else box(mm.parameterTypes[k]).isInstance(v)
+                      }
+                  } ?: cs[0]
+                  best.isAccessible = true
+                  return best.invoke(o, *a)
+              }
+
+              fun f(o: Any, n: String): Any? = o.javaClass.getField(n).get(o)
+              fun num(o: Any, vararg names: String): Int {
+                  for (n in names) {
+                      try {
+                          val fd = o.javaClass.getField(n)
+                          if (fd.type == Int::class.javaPrimitiveType) return fd.getInt(o)
+                      } catch (t: Throwable) { }
                   }
-                  for (f in holder.javaClass.fields) {
-                      if (f.type.simpleName == "Traits") { val v = f.get(holder); if (v != null) return listInside(v) }
-                  }
-                  return emptyList<Any>()
-              }
-
-              private fun listInside(tr: Any): List<*> {
-                  try { val v = tr.fld("traits"); if (v is List<*>) return v } catch (_: Throwable) {}
-                  for (f in tr.javaClass.fields) { val v = f.get(tr); if (v is List<*>) return v }
-                  return emptyList<Any>()
-              }
-
-              private fun nameIdx(t: Any): Int {
-                  for (n in arrayOf("name_index", "name")) { try { return t.ifld(n) } catch (_: Throwable) {} }
-                  return 0
-              }
-              private fun methodIdx(t: Any): Int {
-                  for (n in arrayOf("method_info", "method_index", "method")) { try { return t.ifld(n) } catch (_: Throwable) {} }
                   return -1
               }
-
-              fun open(bytes: ByteArray, name: String, progress: (String, Int) -> Unit) {
-                  reset(); cancel = false
-                  fileName = name
-                  progress("Reading header", 6)
-                  val c = Class.forName("com.jpexs.decompiler.flash.SWF")
-                  val ctor = c.getConstructor(InputStream::class.java, java.lang.Boolean.TYPE)
-                  val s = ctor.newInstance(ByteArrayInputStream(bytes), true)
-                  swf = s
-                  version = s.ifld("version")
-                  compression = try { s.fld("compression").toString() } catch (_: Throwable) { "?" }
-                  docClass = try { s.call("getDocumentClass")?.toString() ?: "" } catch (_: Throwable) { "" }
-                  progress("Collecting ABC tags", 22)
-                  val tags = s.call("getAbcList") as List<*>
-                  abcs = tags.mapNotNull { t -> try { t?.call("getABC") } catch (_: Throwable) { null } }
-                  progress("Building class tree", 40)
-                  val packs = s.call("getAS3Packs") as List<*>
-                  val byFull = LinkedHashMap<String, Cls>()
-                  val bySimple = HashMap<String, Cls>()
-                  for (p in packs) {
-                      if (p == null) continue
-                      val cp = try { p.call("getClassPath") } catch (_: Throwable) { null } ?: continue
-                      val full = cp.toString()
-                      val pkg = try { cp.fld("packageStr").toString() } catch (_: Throwable) { "" }
-                      val nm = try { cp.fld("className").toString() } catch (_: Throwable) { full }
-                      val cl = Cls(full, pkg, nm)
-                      byFull[full] = cl; bySimple[nm] = cl
+              private fun listField(o: Any): List<*>? {
+                  for (fd in o.javaClass.fields) {
+                      if (java.util.List::class.java.isAssignableFrom(fd.type)) {
+                          val v = fd.get(o) as? List<*>
+                          if (v != null) return v
+                      }
                   }
-                  progress("Mapping methods", 58)
-                  val all = ArrayList<Mth>()
-                  for (abc in abcs) {
-                      val cp = abc.fld("constants")!!
-                      val owner = HashMap<Int, Triple<String, String, Any?>>()
-                      fun mn(i: Int): String = try { cp.call("multinameToString", i)?.toString() ?: "" } catch (_: Throwable) { "" }
-                      fun walk(holder: Any, ownerName: String, static: Boolean) {
-                          for (t in traitsOf(holder)) {
-                              if (t == null) continue
-                              val k = t.javaClass.simpleName
-                              if (k == "TraitMethodGetterSetter" || k == "TraitFunction") {
-                                  val mi = methodIdx(t); if (mi < 0) continue
-                                  val label = mn(nameIdx(t))
-                                  owner[mi] = Triple(ownerName, label, t)
-                              }
-                          }
-                      }
-                      val inst = abc.fld("instance_info") as List<*>
-                      for (i in inst.indices) {
-                          val ii = inst[i] ?: continue
-                          val nm = mn(ii.ifld("name_index"))
-                          walk(ii, nm, false)
-                          try { walk(ii, nm + " <clinit>", true) } catch (_: Throwable) {}
-                      }
-                      val ci = abc.fld("class_info") as List<*>
-                      for (i in ci.indices) {
-                          val cinfo = ci[i] ?: continue
-                          val nm = if (i < inst.size && inst[i] != null) mn(inst[i]!!.ifld("name_index")) else "class_$i"
-                          walk(cinfo, nm, true)
-                      }
-                      val si = abc.fld("script_info") as List<*>
-                      for (i in si.indices) { val so = si[i] ?: continue; walk(so, "<script $i>", true) }
+                  return null
+              }
+              private fun traitsField(o: Any): Any? {
+                  for (fd in o.javaClass.fields) if (fd.type.simpleName == "Traits") return fd.get(o)
+                  return null
+              }
+
+              fun open(bytes: ByteArray, fname: String) {
+                  name = fname
+                  abcs.clear(); packs.clear(); index.clear(); cache.clear()
+                  clsList = null; diag = ""
+                  val c = Class.forName("com.jpexs.decompiler.flash.SWF")
+                  val ct = c.getConstructor(InputStream::class.java, java.lang.Boolean.TYPE)
+                  swf = ct.newInstance(ByteArrayInputStream(bytes), true)
+                  val ps = m(swf!!, "getAS3Packs") as List<*>
+                  for (p in ps) if (p != null) packs.add(p)
+                  val tl = m(swf!!, "getAbcList") as List<*>
+                  for (t in tl) {
+                      if (t == null) continue
+                      try { val a = m(t, "getABC"); if (a != null) abcs.add(a) } catch (t2: Throwable) { }
+                  }
+              }
+
+              fun classes(): List<Cls> {
+                  val cached = clsList
+                  if (cached != null) return cached
+                  val out = ArrayList<Cls>()
+                  for (p in packs) {
                       try {
-                          val ii0 = inst.firstOrNull()
-                          if (ii0 != null) diag.append("InstanceInfo fields: ").append(ii0.javaClass.fields.joinToString { it.name }).append('\n')
-                      } catch (_: Throwable) {}
-                      val bodies = abc.fld("bodies") as List<*>
+                          val cp = m(p, "getClassPath") ?: continue
+                          val simple = f(cp, "className") as? String ?: continue
+                          val pkg = f(cp, "packageStr")?.toString() ?: ""
+                          val full = if (pkg.isEmpty()) simple else pkg + "." + simple
+                          out.add(Cls(full, simple, pkg, p))
+                      } catch (t: Throwable) { }
+                  }
+                  out.sortBy { it.full }
+                  clsList = out
+                  return out
+              }
+
+              private fun collect(abc: Any, cp: Any, traits: Any?, out: ArrayList<Mth>, seen: HashSet<Int>, static: Boolean) {
+                  if (traits == null) return
+                  val tl = listField(traits)
+                  if (tl == null) {
+                      diag = diag + "Traits fields: " + traits.javaClass.fields.joinToString(",") { it.name } + "\n"
+                      return
+                  }
+                  for (t in tl) {
+                      if (t == null) continue
+                      val kind = num(t, "kind")
+                      if (kind == 0 || kind == 4 || kind == 6) continue
+                      val ni = num(t, "name_index", "name")
+                      val nm = if (ni > 0) {
+                          try { m(cp, "multinameToString", ni) as? String ?: "?" } catch (t2: Throwable) { "?" }
+                      } else "?"
+                      val mi = num(t, "method_info", "methodId", "method_index", "method")
+                      if (mi < 0) continue
+                      if (!seen.add(mi)) continue
+                      val b = try { m(abc, "findBody", mi) } catch (t2: Throwable) { null } ?: continue
+                      val pre = when (kind) { 2 -> "get "; 3 -> "set "; else -> "" }
+                      out.add(Mth((if (static) "static " else "") + pre + nm, abc, b, t, mi))
+                  }
+              }
+
+              fun methodsOf(c: Cls): List<Mth> {
+                  val out = ArrayList<Mth>()
+                  val seen = HashSet<Int>()
+                  val abc = f(c.pack, "abc") ?: return out
+                  val cp = f(abc, "constants") ?: return out
+                  try {
+                      val b = m(abc, "findBodyInstanceInitializerByClass", c.simple)
+                      if (b != null) { val mi = num(b, "method_info"); seen.add(mi); out.add(Mth("<init>  constructor", abc, b, null, mi)) }
+                  } catch (t: Throwable) { }
+                  try {
+                      val b = m(abc, "findBodyClassInitializerByClass", c.simple)
+                      if (b != null) { val mi = num(b, "method_info"); if (seen.add(mi)) out.add(Mth("<clinit>  static init", abc, b, null, mi)) }
+                  } catch (t: Throwable) { }
+                  val ci = try { m(abc, "findClassByName", c.simple) as Int } catch (t: Throwable) { -1 }
+                  if (ci >= 0) {
+                      val il = f(abc, "instance_info") as? List<*>
+                      val inst = il?.getOrNull(ci)
+                      if (inst != null) collect(abc, cp, traitsField(inst), out, seen, false)
+                      val cl = (f(abc, "class_info") as? List<*>)?.getOrNull(ci)
+                      if (cl != null) collect(abc, cp, traitsField(cl), out, seen, true)
+                  }
+                  return out
+              }
+
+              fun pcode(mth: Mth): String {
+                  val code = m(mth.body, "getCode") ?: return ""
+                  return m(code, "toASMSource", mth.abc) as? String ?: ""
+              }
+
+              private fun key(abc: Any, mi: Int): Int = System.identityHashCode(abc) * 31 + mi
+
+              fun buildIndex(prog: (Int, Int) -> Unit) {
+                  index.clear(); cache.clear()
+                  val cs = classes()
+                  val seen = HashSet<Int>()
+                  for (i in cs.indices) {
+                      prog(i, cs.size)
+                      val ms = try { methodsOf(cs[i]) } catch (t: Throwable) { emptyList() }
+                      for (mm in ms) {
+                          if (seen.add(key(mm.abc, mm.mi))) index.add(Idx(cs[i].full, mm.label, mm))
+                      }
+                  }
+                  for (abc in abcs) {
+                      val bodies = f(abc, "bodies") as? List<*> ?: continue
                       for (b in bodies) {
                           if (b == null) continue
-                          val mi = b.ifld("method_info")
-                          val o = owner[mi]
-                          val ownerName = o?.first ?: "<script>"
-                          val mname = o?.second ?: ""
-                          val full = bySimple[ownerName]?.full ?: ownerName
-                          val kind = if (mname.isEmpty()) "body" else "method"
-                          val m = Mth(abc, b, full, mname, kind, o?.third, mi)
-                          all.add(m)
-                          byFull[full]?.methods?.add(m) ?: bySimple[ownerName]?.methods?.add(m)
-                      }
-                  }
-                  methods = all
-                  classes = byFull.values.sortedWith(compareBy({ it.pkg }, { it.name }))
-                  for (cl in classes) cl.methods.sortBy { it.title() }
-                  progress("Loading constant pool", 82)
-                  val sl = ArrayList<SHit>()
-                  if (abcs.isNotEmpty()) {
-                      val cp = abcs[0].fld("constants")!!
-                      val n = cp.call("getStringCount") as Int
-                      for (i in 1 until n) {
-                          val v = try { cp.call("getString", i)?.toString() ?: "" } catch (_: Throwable) { "" }
-                          sl.add(SHit(i, v))
-                      }
-                  }
-                  strings = sl
-                  progress("Ready", 100)
-              }
-
-              fun textOf(m: Mth): String {
-                  m.text?.let { return it }
-                  val code = m.body.call("getCode")!!
-                  val t = code.call("toASMSource", m.abc)?.toString() ?: ""
-                  m.text = t
-                  return t
-              }
-
-              fun searchCode(q: String, case: Boolean, word: Boolean, regex: Boolean,
-                             onHit: (Hit) -> Unit, onProgress: (Int, Int) -> Unit, onDone: (Int) -> Unit) {
-                  val my = gen.incrementAndGet(); cancel = false
-                  pool.execute {
-                      var found = 0
-                      val rx: Regex? = if (regex) try {
-                          Regex(q, if (case) setOf() else setOf(RegexOption.IGNORE_CASE))
-                      } catch (_: Throwable) { null } else null
-                      val total = methods.size
-                      for ((i, m) in methods.withIndex()) {
-                          if (cancel || gen.get() != my) break
-                          val txt = try { textOf(m) } catch (_: Throwable) { continue }
-                          indexedCount = i + 1
-                          val lines = txt.split('\n')
-                          for ((li, line) in lines.withIndex()) {
-                              val ok = when {
-                                  rx != null -> rx.containsMatchIn(line)
-                                  word -> {
-                                      val hay = if (case) line else line.lowercase()
-                                      val nee = if (case) q else q.lowercase()
-                                      var p = hay.indexOf(nee); var hit = false
-                                      while (p >= 0) {
-                                          val a = if (p == 0) ' ' else hay[p - 1]
-                                          val b = if (p + nee.length >= hay.length) ' ' else hay[p + nee.length]
-                                          if (!a.isLetterOrDigit() && a != '_' && !b.isLetterOrDigit() && b != '_') { hit = true; break }
-                                          p = hay.indexOf(nee, p + 1)
-                                      }
-                                      hit
-                                  }
-                                  else -> line.contains(q, !case)
-                              }
-                              if (ok) { found++; val h = Hit(m, li, line.trim()); android.os.Handler(android.os.Looper.getMainLooper()).post { onHit(h) } }
+                          val mi = num(b, "method_info")
+                          if (seen.add(key(abc, mi))) {
+                              index.add(Idx("(script / anonymous)", "body#" + mi, Mth("body#" + mi, abc, b, null, mi)))
                           }
-                          if (i % 40 == 0) android.os.Handler(android.os.Looper.getMainLooper()).post { onProgress(i + 1, total) }
                       }
-                      val f = found
-                      android.os.Handler(android.os.Looper.getMainLooper()).post { onProgress(total, total); onDone(f) }
                   }
+                  prog(cs.size, cs.size)
               }
 
-              fun apply(m: Mth, src: String) {
-                  val miObj = (m.abc.fld("method_info") as List<*>)[m.mi]!!
+              fun searchCode(q: String, max: Int, prog: (Int, Int) -> Unit, onHit: (Hit) -> Unit): Int {
+                  if (index.isEmpty()) buildIndex(prog)
+                  val needle = q.lowercase()
+                  var n = 0
+                  for (i in index.indices) {
+                      if (n >= max) break
+                      prog(i, index.size)
+                      val ix = index[i]
+                      val k = key(ix.m.abc, ix.m.mi)
+                      var txt = cache[k]
+                      if (txt == null) {
+                          txt = try { pcode(ix.m) } catch (t: Throwable) { "" }
+                          cache[k] = txt
+                      }
+                      if (txt.isEmpty()) continue
+                      if (!txt.lowercase().contains(needle)) continue
+                      val lines = txt.split("\n")
+                      for (li in lines.indices) {
+                          if (lines[li].lowercase().contains(needle)) {
+                              n++
+                              onHit(Hit(ix.cls, ix.label, li + 1, lines[li].trim(), ix.m))
+                              if (n >= max) break
+                          }
+                      }
+                  }
+                  return n
+              }
+
+              fun apply(mth: Mth, text: String) {
+                  val abc = mth.abc
+                  val miObj = (f(abc, "method_info") as List<*>)[mth.mi]
+                      ?: throw IllegalStateException("method_info is null")
                   val pc = Class.forName("com.jpexs.decompiler.flash.abc.avm2.parser.pcode.ASM3Parser")
-                  val pm = pc.methods.first { it.name == "parse" && it.parameterTypes.size == 5 }
-                  val code = pm.invoke(null, m.abc, StringReader(src), m.trait, m.body, miObj)
-                  m.body.call("setCode", code!!)
-                  try { m.body.call("setModified") } catch (_: Throwable) {}
-                  try { m.abc.call("clearAllCaches") } catch (_: Throwable) {}
-                  try { swf?.call("setModified", true) } catch (_: Throwable) {}
-                  m.text = src; m.dirty = true; edits++
+                  val mm = pc.methods.first { it.name == "parse" && it.parameterTypes.size == 5 }
+                  val newCode = mm.invoke(null, abc, StringReader(text), mth.trait, mth.body, miObj)
+                  m(mth.body, "setCode", newCode)
+                  try { m(mth.body, "setModified") } catch (t: Throwable) { }
+                  try { m(abc, "clearAllCaches") } catch (t: Throwable) { }
+                  try { m(swf!!, "setModified", true) } catch (t: Throwable) { }
+                  cache.remove(key(abc, mth.mi))
               }
 
-              fun setString(idx: Int, value: String) {
-                  val cp = abcs[0].fld("constants")!!
-                  cp.call("setString", idx, value)
-                  try { swf?.call("setModified", true) } catch (_: Throwable) {}
-                  strings = strings.map { if (it.idx == idx) SHit(idx, value) else it }
-                  edits++
+              fun strings(q: String, max: Int): List<Pair<Int, String>> {
+                  val out = ArrayList<Pair<Int, String>>()
+                  val needle = q.lowercase()
+                  for (abc in abcs) {
+                      val cp = f(abc, "constants") ?: continue
+                      val n = try { m(cp, "getStringCount") as Int } catch (t: Throwable) { 0 }
+                      for (i in 1 until n) {
+                          val s = try { m(cp, "getString", i) as? String ?: "" } catch (t: Throwable) { "" }
+                          if (s.lowercase().contains(needle)) {
+                              out.add(Pair(i, s))
+                              if (out.size >= max) return out
+                          }
+                      }
+                  }
+                  return out
               }
 
-              fun save(out: java.io.OutputStream) { swf!!.call("saveTo", out); edits = 0 }
+              fun save(out: OutputStream) { m(swf!!, "saveTo", out) }
           }
           '''
 
-          F['app/src/main/java/org/dadash/swfeditor/CodeEditor.kt'] = r'''
+          F['app/src/main/java/org/dadash/swfeditor/Fmt.kt'] = r'''
           package org.dadash.swfeditor
 
-          import android.content.Context
-          import android.graphics.*
-          import android.text.*
-          import android.text.style.BackgroundColorSpan
+          import android.graphics.Typeface
+          import android.text.SpannableStringBuilder
+          import android.text.Spanned
           import android.text.style.ForegroundColorSpan
           import android.text.style.StyleSpan
-          import android.util.TypedValue
-          import android.view.Gravity
-          import android.view.View
-          import android.widget.EditText
-          import android.widget.FrameLayout
-          import android.widget.HorizontalScrollView
 
-          object Hi {
-              private val OPS = HashSet<String>()
-              private val META = HashSet<String>()
-              init {
-                  OPS.addAll(("bkpt nop throw getsuper setsuper dxns dxnslate kill label ifnlt ifnle ifngt ifnge jump " +
-                      "iftrue iffalse ifeq ifne iflt ifle ifgt ifge ifstricteq ifstrictne lookupswitch pushwith popscope " +
-                      "nextname hasnext pushnull pushundefined pushuninitialized nextvalue pushbyte pushshort pushtrue " +
-                      "pushfalse pushnan pop dup swap pushstring pushint pushuint pushdouble pushscope pushnamespace " +
-                      "hasnext2 li8 li16 li32 lf32 lf64 si8 si16 si32 sf32 sf64 newfunction call construct callmethod " +
-                      "callstatic callsuper callproperty returnvoid returnvalue constructsuper constructprop callproplex " +
-                      "callinterface callsupervoid callpropvoid sxi1 sxi8 sxi16 applytype newobject newarray newactivation " +
-                      "newclass getdescendants newcatch findpropstrict findproperty finddef getlex setproperty getlocal " +
-                      "setlocal getglobalscope getscopeobject getproperty getouterscope initproperty deleteproperty " +
-                      "getslot setslot getglobalslot setglobalslot convert_s esc_xelem esc_xattr convert_i convert_u " +
-                      "convert_d convert_b convert_o checkfilter coerce coerce_a coerce_s astype astypelate negate " +
-                      "increment inclocal decrement declocal typeof not bitnot add subtract multiply divide modulo " +
-                      "lshift rshift urshift bitand bitor bitxor equals strictequals lessthan lessequals greaterthan " +
-                      "greaterequals instanceof istype istypelate in increment_i decrement_i inclocal_i declocal_i " +
-                      "negate_i add_i subtract_i multiply_i getlocal0 getlocal1 getlocal2 getlocal3 setlocal0 setlocal1 " +
-                      "setlocal2 setlocal3 debug debugline debugfile bkptline timestamp").split(" "))
-                  META.addAll(("function method body trait slot const class getter setter maxstack localcount " +
-                      "initscopedepth maxscopedepth try catch end code param returns name flag refid extends " +
-                      "implements interface public private protected internal static final override native").split(" "))
+          object Fmt {
+              private val strRe = Regex("\"[^\"]*\"")
+              private val numRe = Regex("-?\\b\\d+(\\.\\d+)?\\b")
+              private val nameRe = Regex("\\b(QName|Multiname|RTQName|RTQNameL|MultinameL|TypeName|Namespace|PackageNamespace|PrivateNamespace|ProtectedNamespace|StaticProtectedNs|PackageInternalNs|ExplicitNamespace)\\b")
+              private val lblRe = Regex("^[A-Za-z_$][A-Za-z0-9_$]*:$")
+
+              fun tidy(src: String): String {
+                  val sb = StringBuilder()
+                  for (raw in src.split("\n")) {
+                      val l = raw.trim()
+                      if (l.isEmpty()) { sb.append("\n"); continue }
+                      val head = l.startsWith(";") || l.endsWith(":") || l.startsWith("trait") ||
+                          l.startsWith("end ;") || l.startsWith("method") || l.startsWith("try") ||
+                          l.startsWith("catch") || l.startsWith("}") || l.startsWith("{")
+                      if (!head) sb.append("    ")
+                      sb.append(l).append("\n")
+                  }
+                  return sb.toString().trimEnd('\n')
               }
 
-              fun paint(src: String, query: String?, case: Boolean, enabled: Boolean): Spannable {
-                  val sp = SpannableStringBuilder(src)
-                  if (enabled && src.length < 400000) {
-                      var i = 0
-                      val n = src.length
-                      var lineStart = true
-                      while (i < n) {
-                          val ch = src[i]
-                          when {
-                              ch == '\n' -> { lineStart = true; i++ }
-                              ch == ' ' || ch == '\t' || ch == '\r' -> i++
-                              ch == ';' && lineStart -> {
-                                  var j = src.indexOf('\n', i); if (j < 0) j = n
-                                  sp.setSpan(ForegroundColorSpan(P.txt3), i, j, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                                  i = j
+              fun paint(text: String): SpannableStringBuilder {
+                  val sp = SpannableStringBuilder(text)
+                  var pos = 0
+                  for (line in text.split("\n")) {
+                      val len = line.length
+                      val t = line.trim()
+                      if (t.startsWith(";")) {
+                          sp.setSpan(ForegroundColorSpan(T.cCmt), pos, pos + len, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                      } else if (lblRe.matches(t)) {
+                          sp.setSpan(ForegroundColorSpan(T.cLbl), pos, pos + len, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                          sp.setSpan(StyleSpan(Typeface.BOLD), pos, pos + len, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                      } else {
+                          sp.setSpan(ForegroundColorSpan(T.cTxt), pos, pos + len, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                          val off = line.indexOfFirst { !it.isWhitespace() }
+                          if (off >= 0) {
+                              var e = off
+                              while (e < len && (line[e].isLetterOrDigit() || line[e] == '_')) e++
+                              if (e > off) {
+                                  sp.setSpan(ForegroundColorSpan(T.cOp), pos + off, pos + e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                                  sp.setSpan(StyleSpan(Typeface.BOLD), pos + off, pos + e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                               }
-                              ch == '/' && i + 1 < n && src[i + 1] == '/' -> {
-                                  var j = src.indexOf('\n', i); if (j < 0) j = n
-                                  sp.setSpan(ForegroundColorSpan(P.txt3), i, j, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                                  i = j
-                              }
-                              ch == '"' -> {
-                                  var j = i + 1
-                                  while (j < n) { if (src[j] == '\\') { j += 2; continue }; if (src[j] == '"' || src[j] == '\n') break; j++ }
-                                  val e = if (j < n && src[j] == '"') j + 1 else j
-                                  sp.setSpan(ForegroundColorSpan(P.green), i, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                                  i = e; lineStart = false
-                              }
-                              ch.isDigit() || (ch == '-' && i + 1 < n && src[i + 1].isDigit()) -> {
-                                  var j = i + 1
-                                  while (j < n && (src[j].isLetterOrDigit() || src[j] == '.' || src[j] == 'x')) j++
-                                  sp.setSpan(ForegroundColorSpan(P.amber), i, j, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                                  i = j; lineStart = false
-                              }
-                              ch.isLetter() || ch == '_' || ch == '$' -> {
-                                  var j = i
-                                  while (j < n && (src[j].isLetterOrDigit() || src[j] == '_' || src[j] == '$')) j++
-                                  val w = src.substring(i, j)
-                                  val col = when {
-                                      META.contains(w) -> P.magenta
-                                      OPS.contains(w) -> P.blue
-                                      w.startsWith("getlocal") || w.startsWith("setlocal") || w.startsWith("inclocal") ||
-                                          w.startsWith("declocal") || w == "kill" -> P.violet
-                                      w.length > 1 && w[0].isUpperCase() -> P.cyan
-                                      w.startsWith("L") && w.length > 1 && w[1].isDigit() -> P.accent
-                                      else -> 0
-                                  }
-                                  if (col != 0) {
-                                      sp.setSpan(ForegroundColorSpan(col), i, j, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                                      if (OPS.contains(w) || META.contains(w))
-                                          sp.setSpan(StyleSpan(Typeface.BOLD), i, j, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                                  }
-                                  i = j; lineStart = false
-                              }
-                              else -> { i++; if (!ch.isWhitespace()) lineStart = false }
                           }
+                          for (mr in strRe.findAll(line))
+                              sp.setSpan(ForegroundColorSpan(T.cStr), pos + mr.range.first, pos + mr.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                          for (mr in nameRe.findAll(line))
+                              sp.setSpan(ForegroundColorSpan(T.cName), pos + mr.range.first, pos + mr.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                          for (mr in numRe.findAll(line))
+                              sp.setSpan(ForegroundColorSpan(T.cNum), pos + mr.range.first, pos + mr.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                       }
-                  }
-                  if (!query.isNullOrEmpty()) {
-                      val hay = if (case) src else src.lowercase()
-                      val nee = if (case) query else query.lowercase()
-                      var p = hay.indexOf(nee)
-                      var guard = 0
-                      while (p >= 0 && guard++ < 20000) {
-                          sp.setSpan(BackgroundColorSpan(P.accent and 0x50FFFFFF), p, p + nee.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                          p = hay.indexOf(nee, p + nee.length)
-                      }
+                      pos += len + 1
                   }
                   return sp
               }
-          }
-
-          class CodeEditor(ctx: Context) : FrameLayout(ctx) {
-              var fontSp = 12f
-              var showGutter = true
-              var wrap = false
-              var syntax = true
-              var onCaret: (Int, Int) -> Unit = { _, _ -> }
-              private val gp = Paint(Paint.ANTI_ALIAS_FLAG)
-              private val gutterW = ctx.dp(46)
-
-              val edit = object : EditText(ctx) {
-                  fun rng() = computeVerticalScrollRange()
-                  fun ext() = computeVerticalScrollExtent()
-                  fun off() = computeVerticalScrollOffset()
-                  override fun onScrollChanged(l: Int, t: Int, ol: Int, ot: Int) {
-                      super.onScrollChanged(l, t, ol, ot); invalidate()
-                  }
-                  override fun onSelectionChanged(a: Int, b: Int) {
-                      super.onSelectionChanged(a, b)
-                      val lay = layout ?: return
-                      val ln = lay.getLineForOffset(a)
-                      val col = a - lay.getLineStart(ln)
-                      onCaret(ln + 1, col + 1)
-                      invalidate()
-                  }
-              }
-              private val hsc = HorizontalScrollView(ctx)
-
-              init {
-                  setBackgroundColor(P.bg2)
-                  edit.setBackgroundColor(Color.TRANSPARENT)
-                  edit.setTextColor(P.txt)
-                  edit.typeface = Typeface.MONOSPACE
-                  edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSp)
-                  edit.gravity = Gravity.TOP or Gravity.START
-                  edit.setPadding(ctx.dp(10), ctx.dp(10), ctx.dp(18), ctx.dp(120))
-                  edit.isVerticalScrollBarEnabled = false
-                  edit.isHorizontalScrollBarEnabled = false
-                  edit.setHorizontallyScrolling(true)
-                  edit.setTextIsSelectable(true)
-                  edit.imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
-                  edit.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                  edit.textCursorDrawable = round(P.accent, ctx.dp(1).toFloat())
-                  edit.setHighlightColor(P.accent and 0x44FFFFFF)
-                  hsc.isHorizontalScrollBarEnabled = false
-                  hsc.addView(edit, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
-                  addView(hsc, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-                  setWillNotDraw(false)
-              }
-
-              fun applyOptions() {
-                  edit.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSp)
-                  edit.setHorizontallyScrolling(!wrap)
-                  val lp = hsc.layoutParams as LayoutParams
-                  lp.leftMargin = if (showGutter) gutterW else 0
-                  hsc.layoutParams = lp
-                  val elp = edit.layoutParams as LayoutParams
-                  elp.width = if (wrap) LayoutParams.MATCH_PARENT else LayoutParams.WRAP_CONTENT
-                  edit.layoutParams = elp
-                  if (wrap) hsc.scrollTo(0, 0)
-                  invalidate()
-              }
-
-              fun load(src: String, q: String?, case: Boolean) {
-                  edit.setText(Hi.paint(src, q, case, syntax))
-                  edit.setSelection(0)
-                  hsc.scrollTo(0, 0); edit.scrollTo(0, 0)
-                  invalidate()
-              }
-
-              fun raw(): String = edit.text.toString()
-
-              fun gotoLine(line: Int) {
-                  post {
-                      val lay = edit.layout ?: return@post
-                      val l = (line - 1).coerceIn(0, lay.lineCount - 1)
-                      edit.scrollTo(0, (lay.getLineTop(l) - height / 3).coerceAtLeast(0))
-                      edit.setSelection(lay.getLineStart(l))
-                      invalidate()
-                  }
-              }
-
-              override fun onDraw(c: Canvas) {
-                  val lh = edit.lineHeight.toFloat()
-                  if (lh > 0) {
-                      val lay = edit.layout
-                      if (lay != null) {
-                          val sel = edit.selectionStart.coerceAtLeast(0)
-                          val cl = lay.getLineForOffset(sel.coerceAtMost(edit.text.length))
-                          val y = edit.paddingTop + lay.getLineTop(cl) - edit.scrollY + edit.extendedPaddingTop
-                          gp.color = 0x0DFFFFFF
-                          c.drawRect(0f, y, width.toFloat(), y + lh, gp)
-                      }
-                  }
-                  super.onDraw(c)
-              }
-
-              override fun dispatchDraw(c: Canvas) {
-                  super.dispatchDraw(c)
-                  val lh = edit.lineHeight.toFloat()
-                  if (showGutter && lh > 0) {
-                      gp.color = P.surface
-                      c.drawRect(0f, 0f, gutterW.toFloat(), height.toFloat(), gp)
-                      gp.color = P.line
-                      c.drawRect(gutterW - 1f, 0f, gutterW.toFloat(), height.toFloat(), gp)
-                      gp.typeface = Typeface.MONOSPACE
-                      gp.textSize = edit.textSize * 0.82f
-                      gp.textAlign = Paint.Align.RIGHT
-                      val fm = gp.fontMetricsInt
-                      val sy = edit.scrollY
-                      val lay = edit.layout
-                      val total = lay?.lineCount ?: edit.lineCount
-                      val sel = edit.selectionStart.coerceAtLeast(0)
-                      val curLine = if (lay != null) lay.getLineForOffset(sel.coerceAtMost(edit.text.length)) else 0
-                      val first = ((sy - edit.paddingTop) / lh.toInt()).coerceAtLeast(0)
-                      val count = (height / lh).toInt() + 2
-                      var k = first
-                      while (k < total && k < first + count) {
-                          val y = edit.paddingTop + k * lh - sy - fm.ascent + edit.extendedPaddingTop
-                          gp.color = if (k == curLine) P.accent else P.txt3
-                          c.drawText((k + 1).toString(), gutterW - ctx8(), y, gp)
-                          k++
-                      }
-                      gp.textAlign = Paint.Align.LEFT
-                  }
-                  val r = edit.rng().toFloat(); val e = edit.ext().toFloat(); val o = edit.off().toFloat()
-                  if (r > e && e > 0) {
-                      val th = (height * (e / r)).coerceAtLeast(dp(28).toFloat())
-                      val ty = (height - th) * (o / (r - e)).coerceIn(0f, 1f)
-                      gp.color = 0x12FFFFFF
-                      c.drawRoundRect(RectF(width - dp(7).toFloat(), 0f, width - dp(3).toFloat(), height.toFloat()), dp(3).toFloat(), dp(3).toFloat(), gp)
-                      gp.color = P.accent and 0xAAFFFFFF
-                      c.drawRoundRect(RectF(width - dp(7).toFloat(), ty, width - dp(3).toFloat(), ty + th), dp(3).toFloat(), dp(3).toFloat(), gp)
-                  }
-              }
-              private fun ctx8() = resources.displayMetrics.density * 8
-              private fun dp(v: Int) = (resources.displayMetrics.density * v).toInt()
           }
           '''
 
@@ -728,1072 +449,545 @@ jobs:
           package org.dadash.swfeditor
 
           import android.app.Activity
-          import android.content.Context
           import android.content.Intent
-          import android.graphics.*
-          import android.graphics.drawable.GradientDrawable
-          import android.net.Uri
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.ColorDrawable
           import android.os.Bundle
-          import android.os.Handler
-          import android.os.Looper
           import android.text.Editable
-          import android.text.Spannable
-          import android.text.SpannableStringBuilder
+          import android.text.Spanned
           import android.text.TextWatcher
           import android.text.style.BackgroundColorSpan
-          import android.text.style.ForegroundColorSpan
-          import android.util.TypedValue
-          import android.view.*
-          import android.view.inputmethod.InputMethodManager
-          import android.widget.*
-          import kotlin.math.min
-
-          class Node(val kind: Int, val title: String, val sub: String, val depth: Int,
-                     var open: Boolean = false, val cls: Cls? = null, val mth: Mth? = null, val count: Int = 0)
+          import android.util.Log
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.BaseAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.ProgressBar
+          import android.widget.TextView
+          import android.widget.Toast
 
           class MainActivity : Activity() {
-              private lateinit var root: FrameLayout
-              private lateinit var titleTv: TextView
-              private lateinit var subTv: TextView
-              private lateinit var crumb: TextView
-              private lateinit var statusL: TextView
-              private lateinit var statusR: TextView
-              private lateinit var modPill: TextView
-              private lateinit var editor: CodeEditor
-              private lateinit var empty: ScrollView
-              private lateinit var tabRow: LinearLayout
-              private lateinit var tabScroll: HorizontalScrollView
-              private lateinit var findBar: LinearLayout
-              private lateinit var findCount: TextView
-              private lateinit var drawer: LinearLayout
-              private lateinit var scrim: View
-              private lateinit var treeList: ListView
-              private lateinit var treeFilter: EditText
-              private lateinit var treeCount: TextView
-              private lateinit var searchPane: LinearLayout
-              private lateinit var sq: EditText
-              private lateinit var sList: ListView
-              private lateinit var sProg: ProgressBar
-              private lateinit var sStat: TextView
-              private lateinit var loadPane: LinearLayout
-              private lateinit var loadTxt: TextView
-              private lateinit var loadBar: ProgressBar
-              private lateinit var snackTv: TextView
-              private lateinit var recentBox: LinearLayout
-              private lateinit var brand: TextView
-              private lateinit var saveBadge: TextView
+              private lateinit var content: FrameLayout
+              private lateinit var nav: LinearLayout
+              private lateinit var title: TextView
+              private lateinit var sub: TextView
+              private var tab = 0
 
-              private val tabs = ArrayList<Mth>()
-              private var active: Mth? = null
-              private var nodes = ArrayList<Node>()
-              private var shown = ArrayList<Node>()
-              private val expanded = HashSet<String>()
-              private var scope = 0
-              private var optCase = false
-              private var optWord = false
-              private var optRegex = false
-              private var hits = ArrayList<Any>()
-              private var matchLines = ArrayList<Int>()
-              private var matchIdx = 0
-              private var lastQuery = ""
-              private var treeAdapter: BaseAdapter? = null
-              private var hitAdapter: BaseAdapter? = null
-              private val H = Handler(Looper.getMainLooper())
-              private var accentIdx = 0
-              private val accentViews = ArrayList<(Int) -> Unit>()
+              private var cur: Mth? = null
+              private var curName = ""
+              private var ed: EditText? = null
+              private var hits = ArrayList<IntRange>()
+              private var hitAt = -1
+              private var hitLbl: TextView? = null
+              private var pendingLine = 0
+              private var pendingQuery = ""
+
+              private fun say(s: String) { runOnUiThread { sub.text = s } }
+              private fun toast(s: String) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() }
+              private fun bg(f: () -> Unit) {
+                  Thread {
+                      try { f() } catch (t: Throwable) { say("ERR " + t.message); Log.e("swf", "err", t) }
+                  }.start()
+              }
 
               override fun onCreate(b: Bundle?) {
                   super.onCreate(b)
-                  window.statusBarColor = P.bg
-                  window.navigationBarColor = P.bg
-                  build()
+                  window.statusBarColor = T.bg
+                  window.navigationBarColor = T.bg
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setBackgroundColor(T.bg)
+
+                  val bar = LinearLayout(this)
+                  bar.orientation = LinearLayout.VERTICAL
+                  bar.setBackgroundColor(T.surface)
+                  bar.setPadding(dp(16), dp(12), dp(16), dp(12))
+                  title = TextView(this)
+                  title.text = "SWF Editor"
+                  title.setTextColor(T.txt)
+                  title.textSize = 17f
+                  title.setTypeface(null, Typeface.BOLD)
+                  sub = TextView(this)
+                  sub.text = "open a .swf to start"
+                  sub.setTextColor(T.txt2)
+                  sub.textSize = 11f
+                  bar.addView(title)
+                  bar.addView(sub)
+                  root.addView(bar)
+
+                  content = FrameLayout(this)
+                  root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+
+                  nav = LinearLayout(this)
+                  nav.orientation = LinearLayout.HORIZONTAL
+                  nav.setBackgroundColor(T.surface)
+                  nav.setPadding(dp(6), dp(6), dp(6), dp(8))
+                  val labels = listOf("Open", "Classes", "Search", "Strings", "Save")
+                  for (i in labels.indices) {
+                      val v = TextView(this)
+                      v.text = labels[i]
+                      v.gravity = Gravity.CENTER
+                      v.textSize = 12f
+                      v.setPadding(dp(2), dp(9), dp(2), dp(9))
+                      v.setOnClickListener { onTab(i) }
+                      nav.addView(v, LinearLayout.LayoutParams(0, -2, 1f))
+                  }
+                  root.addView(nav)
                   setContentView(root)
-                  showEmpty()
-                  renderRecents()
+                  mark(0)
+                  welcome()
               }
 
-              private fun d(v: Int) = dp(v)
-
-              private fun iconBtn(name: String, size: Int = 40, tint: Int = P.txt2, act: () -> Unit): FrameLayout {
-                  val f = FrameLayout(this)
-                  val ic = Icon(this, name, tint)
-                  val s = d(20)
-                  val lp = FrameLayout.LayoutParams(s, s); lp.gravity = Gravity.CENTER
-                  f.addView(ic, lp)
-                  f.background = ripple(round(P.elev, d(10).toFloat()), this)
-                  f.setOnClickListener { act() }
-                  f.layoutParams = LinearLayout.LayoutParams(d(size), d(size))
-                  accentViews.add { }
-                  return f
-              }
-
-              private fun toggle(txt: String, initial: Boolean, act: (Boolean) -> Unit): TextView {
-                  val t = label(this, txt, 10.5f, P.txt2, true)
-                  t.gravity = Gravity.CENTER
-                  t.setPadding(d(9), 0, d(9), 0)
-                  var on = initial
-                  fun paint() {
-                      t.background = round(if (on) (P.accent and 0x22FFFFFF) else P.surface, d(8).toFloat(),
-                          if (on) P.accent else P.line, d(1))
-                      t.setTextColor(if (on) P.accent else P.txt3)
-                  }
-                  paint()
-                  t.setOnClickListener { on = !on; paint(); act(on) }
-                  t.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, d(28)).apply { rightMargin = d(6) }
-                  accentViews.add { paint() }
-                  return t
-              }
-
-              private fun build() {
-                  root = FrameLayout(this); root.setBackgroundColor(P.bg)
-
-                  val main = LinearLayout(this); main.orientation = LinearLayout.VERTICAL
-                  main.setBackgroundColor(P.bg)
-
-                  // ---- top bar
-                  val top = LinearLayout(this); top.orientation = LinearLayout.HORIZONTAL
-                  top.gravity = Gravity.CENTER_VERTICAL
-                  top.setPadding(d(12), d(10), d(10), d(10))
-                  top.setBackgroundColor(P.surface)
-                  brand = label(this, "S", 15f, Color.WHITE, true)
-                  brand.gravity = Gravity.CENTER
-                  brand.background = grad(P.accent, P.magenta, d(10).toFloat())
-                  brand.layoutParams = LinearLayout.LayoutParams(d(34), d(34)).apply { rightMargin = d(10) }
-                  accentViews.add { brand.background = grad(P.accent, P.magenta, d(10).toFloat()) }
-                  top.addView(brand)
-
-                  val tcol = LinearLayout(this); tcol.orientation = LinearLayout.VERTICAL
-                  titleTv = label(this, "SWF Studio", 14f, P.txt, true)
-                  subTv = label(this, "open a .swf to begin", 10f, P.txt3)
-                  subTv.setPadding(0, d(3), 0, 0)
-                  tcol.addView(titleTv); tcol.addView(subTv)
-                  top.addView(tcol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-
-                  val treeBtn = iconBtn("tree") { openDrawer() }
-                  top.addView(treeBtn)
-                  val sBtn = iconBtn("search", tint = P.accent) { openSearch("") }
-                  accentViews.add { (sBtn.getChildAt(0) as Icon).tint(P.accent) }
-                  top.addView(sBtn)
-                  val saveWrap = FrameLayout(this)
-                  val sv = iconBtn("save") { doSave() }
-                  saveWrap.addView(sv)
-                  saveBadge = label(this, "0", 8f, Color.WHITE, true)
-                  saveBadge.gravity = Gravity.CENTER
-                  saveBadge.background = round(P.red, d(7).toFloat())
-                  saveBadge.visibility = View.GONE
-                  val blp = FrameLayout.LayoutParams(d(15), d(15)); blp.gravity = Gravity.END or Gravity.TOP
-                  saveWrap.addView(saveBadge, blp)
-                  saveWrap.layoutParams = LinearLayout.LayoutParams(d(40), d(40))
-                  top.addView(saveWrap)
-                  top.addView(iconBtn("menu") { showMenu() })
-                  main.addView(top, LinearLayout.LayoutParams(-1, -2))
-
-                  val hair = View(this); hair.setBackgroundColor(P.line)
-                  main.addView(hair, LinearLayout.LayoutParams(-1, d(1)))
-
-                  // ---- tabs
-                  tabScroll = HorizontalScrollView(this)
-                  tabScroll.isHorizontalScrollBarEnabled = false
-                  tabScroll.setBackgroundColor(P.bg2)
-                  tabRow = LinearLayout(this); tabRow.orientation = LinearLayout.HORIZONTAL
-                  tabRow.setPadding(d(8), d(6), d(8), d(6))
-                  tabScroll.addView(tabRow)
-                  tabScroll.visibility = View.GONE
-                  main.addView(tabScroll, LinearLayout.LayoutParams(-1, -2))
-
-                  // ---- tool strip (always visible, live)
-                  val tools = HorizontalScrollView(this)
-                  tools.isHorizontalScrollBarEnabled = false
-                  tools.setBackgroundColor(P.surface)
-                  val tr = LinearLayout(this); tr.orientation = LinearLayout.HORIZONTAL
-                  tr.gravity = Gravity.CENTER_VERTICAL
-                  tr.setPadding(d(10), d(6), d(10), d(6))
-                  fun mini(txt: String, act: () -> Unit): TextView {
-                      val t = label(this, txt, 11f, P.txt2, true)
-                      t.gravity = Gravity.CENTER
-                      t.background = ripple(round(P.elev, d(8).toFloat(), P.line, d(1)), this)
-                      t.setPadding(d(10), 0, d(10), 0)
-                      t.setOnClickListener { act() }
-                      t.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, d(28)).apply { rightMargin = d(6) }
-                      return t
-                  }
-                  tr.addView(mini("A−") { editor.fontSp = (editor.fontSp - 1).coerceAtLeast(8f); editor.applyOptions(); snack("font ${editor.fontSp.toInt()}sp") })
-                  tr.addView(mini("A+") { editor.fontSp = (editor.fontSp + 1).coerceAtMost(24f); editor.applyOptions(); snack("font ${editor.fontSp.toInt()}sp") })
-                  tr.addView(toggle("123", true) { editor.showGutter = it; editor.applyOptions() })
-                  tr.addView(toggle("wrap", false) { editor.wrap = it; editor.applyOptions() })
-                  tr.addView(toggle("color", true) { editor.syntax = it; active?.let { m -> editor.load(editor.raw(), lastQuery.ifEmpty { null }, optCase) } })
-                  tr.addView(toggle("mono", true) { editor.edit.typeface = if (it) Typeface.MONOSPACE else Typeface.create("sans-serif", Typeface.NORMAL); editor.applyOptions() })
-                  for (i in 0..2) {
-                      val dot = View(this)
-                      dot.background = round(P.themes[i][0], d(9).toFloat(), P.line, d(1))
-                      dot.layoutParams = LinearLayout.LayoutParams(d(18), d(18)).apply { rightMargin = d(6) }
-                      dot.setOnClickListener { setAccent(i) }
-                      tr.addView(dot)
-                  }
-                  tr.addView(mini("reset") {
-                      editor.fontSp = 12f; editor.showGutter = true; editor.wrap = false; editor.syntax = true
-                      editor.edit.typeface = Typeface.MONOSPACE; editor.applyOptions(); snack("view reset")
-                  })
-                  tools.addView(tr)
-                  main.addView(tools, LinearLayout.LayoutParams(-1, -2))
-
-                  // ---- breadcrumb
-                  crumb = label(this, "—", 10f, P.txt3, false, true)
-                  crumb.setPadding(d(12), d(7), d(12), d(7))
-                  crumb.setBackgroundColor(P.bg2)
-                  crumb.maxLines = 1; crumb.ellipsize = android.text.TextUtils.TruncateAt.START
-                  main.addView(crumb, LinearLayout.LayoutParams(-1, -2))
-
-                  // ---- content
-                  val content = FrameLayout(this)
-                  editor = CodeEditor(this)
-                  editor.onCaret = { l, c -> statusL.text = "Ln $l, Col $c" }
-                  content.addView(editor, FrameLayout.LayoutParams(-1, -1))
-                  empty = buildEmpty()
-                  content.addView(empty, FrameLayout.LayoutParams(-1, -1))
-                  main.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
-
-                  // ---- find bar
-                  findBar = LinearLayout(this); findBar.orientation = LinearLayout.HORIZONTAL
-                  findBar.gravity = Gravity.CENTER_VERTICAL
-                  findBar.setBackgroundColor(P.elev)
-                  findBar.setPadding(d(12), d(4), d(8), d(4))
-                  findBar.visibility = View.GONE
-                  findCount = label(this, "0 / 0", 11f, P.accent, true)
-                  accentViews.add { findCount.setTextColor(P.accent) }
-                  findBar.addView(findCount, LinearLayout.LayoutParams(0, -2, 1f))
-                  findBar.addView(iconBtn("prev", 32) { stepMatch(-1) })
-                  findBar.addView(iconBtn("next", 32) { stepMatch(1) })
-                  findBar.addView(iconBtn("close", 32) { findBar.visibility = View.GONE; matchLines.clear(); reloadEditor(null) })
-                  main.addView(findBar, LinearLayout.LayoutParams(-1, -2))
-
-                  // ---- status bar
-                  val st = LinearLayout(this); st.orientation = LinearLayout.HORIZONTAL
-                  st.gravity = Gravity.CENTER_VERTICAL
-                  st.setBackgroundColor(P.surface)
-                  st.setPadding(d(12), d(6), d(12), d(6))
-                  statusL = label(this, "Ln 1, Col 1", 9.5f, P.txt3, false, true)
-                  st.addView(statusL, LinearLayout.LayoutParams(0, -2, 1f))
-                  modPill = label(this, "SAVED", 8.5f, P.green, true)
-                  modPill.setPadding(d(7), d(3), d(7), d(3))
-                  modPill.background = round(0x229BE564, d(6).toInt().toFloat(), P.green and 0x66FFFFFF, d(1))
-                  st.addView(modPill)
-                  statusR = label(this, "", 9.5f, P.txt3, false, true)
-                  statusR.setPadding(d(10), 0, 0, 0)
-                  st.addView(statusR)
-                  main.addView(st, LinearLayout.LayoutParams(-1, -2))
-
-                  root.addView(main, FrameLayout.LayoutParams(-1, -1))
-
-                  // ---- scrim + drawer
-                  scrim = View(this); scrim.setBackgroundColor(0xB0000000.toInt())
-                  scrim.visibility = View.GONE
-                  scrim.setOnClickListener { closeDrawer() }
-                  root.addView(scrim, FrameLayout.LayoutParams(-1, -1))
-                  buildDrawer()
-                  root.addView(drawer)
-                  buildSearch()
-                  root.addView(searchPane, FrameLayout.LayoutParams(-1, -1))
-                  searchPane.visibility = View.GONE
-
-                  loadPane = LinearLayout(this); loadPane.orientation = LinearLayout.VERTICAL
-                  loadPane.gravity = Gravity.CENTER
-                  loadPane.setBackgroundColor(0xE00A0D12.toInt())
-                  loadPane.visibility = View.GONE
-                  val card = LinearLayout(this); card.orientation = LinearLayout.VERTICAL
-                  card.setPadding(d(24), d(22), d(24), d(22))
-                  card.background = round(P.surface, d(16).toFloat(), P.line, d(1))
-                  card.gravity = Gravity.CENTER_HORIZONTAL
-                  loadTxt = label(this, "Working", 12.5f, P.txt, true)
-                  card.addView(loadTxt)
-                  loadBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
-                  loadBar.max = 100
-                  loadBar.progressDrawable = round(P.accent, d(3).toFloat())
-                  loadBar.setBackgroundColor(P.elev)
-                  accentViews.add { loadBar.progressDrawable = round(P.accent, d(3).toFloat()) }
-                  card.addView(loadBar, LinearLayout.LayoutParams(d(220), d(5)).apply { topMargin = d(14) })
-                  loadPane.addView(card)
-                  root.addView(loadPane, FrameLayout.LayoutParams(-1, -1))
-
-                  snackTv = label(this, "", 11.5f, P.txt, true)
-                  snackTv.setPadding(d(16), d(11), d(16), d(11))
-                  snackTv.background = round(P.elev2, d(12).toFloat(), P.line, d(1))
-                  snackTv.visibility = View.GONE
-                  val slp = FrameLayout.LayoutParams(-2, -2)
-                  slp.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                  slp.bottomMargin = d(56)
-                  root.addView(snackTv, slp)
-              }
-
-              private fun setAccent(i: Int) {
-                  accentIdx = i
-                  P.accent = P.themes[i][0]; P.accent2 = P.themes[i][1]
-                  for (f in accentViews) try { f(P.accent) } catch (_: Throwable) {}
-                  editor.invalidate(); renderTabs(); treeAdapter?.notifyDataSetChanged(); hitAdapter?.notifyDataSetChanged()
-                  snack("accent ${i + 1}")
-              }
-
-              private fun buildEmpty(): ScrollView {
-                  val sv = ScrollView(this); sv.isVerticalScrollBarEnabled = false
-                  sv.setBackgroundColor(P.bg)
-                  val col = LinearLayout(this); col.orientation = LinearLayout.VERTICAL
-                  col.setPadding(d(22), d(30), d(22), d(40))
-                  val hero = label(this, "SWF", 46f, P.txt, true)
-                  hero.paint.shader = LinearGradient(0f, 0f, 320f, 0f,
-                      intArrayOf(P.accent, P.magenta, P.cyan), null, Shader.TileMode.CLAMP)
-                  col.addView(hero)
-                  col.addView(label(this, "STUDIO", 13f, P.txt3, true).apply { letterSpacing = 0.42f })
-                  val desc = label(this, "Bytecode workbench for ActionScript 3. Open a SWF, search every method body for a word like premium, edit the p-code and write a new file.", 12.5f, P.txt2)
-                  desc.setLineSpacing(d(3).toFloat(), 1f)
-                  desc.setPadding(0, d(16), 0, d(20))
-                  col.addView(desc)
-
-                  val open = label(this, "OPEN  SWF", 13f, Color.WHITE, true)
-                  open.gravity = Gravity.CENTER
-                  open.background = ripple(grad(P.accent, P.magenta, d(13).toFloat()), this)
-                  open.setPadding(0, d(15), 0, d(15))
-                  open.setOnClickListener { pick() }
-                  accentViews.add { open.background = ripple(grad(P.accent, P.magenta, d(13).toFloat()), this) }
-                  col.addView(open, LinearLayout.LayoutParams(-1, -2))
-
-                  val feats = arrayOf(
-                      Triple("GLOBAL SEARCH", "Scan all 9k+ method bodies for premium, unlock, license — results stream in live.", P.accent),
-                      Triple("CLASS TREE", "Packages, classes and members straight from the ABC constant pool.", P.cyan),
-                      Triple("P-CODE EDIT", "RABCDAsm-style assembly, re-assembled by ASM3Parser and written back.", P.green))
-                  for (f in feats) {
-                      val c = LinearLayout(this); c.orientation = LinearLayout.VERTICAL
-                      c.setPadding(d(15), d(13), d(15), d(13))
-                      c.background = round(P.surface, d(13).toFloat(), P.line, d(1))
-                      val bar = View(this); bar.setBackgroundColor(f.third)
-                      c.addView(bar, LinearLayout.LayoutParams(d(26), d(3)).apply { bottomMargin = d(9) })
-                      c.addView(label(this, f.first, 10.5f, f.third, true).apply { letterSpacing = 0.12f })
-                      val b = label(this, f.second, 11.5f, P.txt2); b.setLineSpacing(d(2).toFloat(), 1f)
-                      b.setPadding(0, d(6), 0, 0); c.addView(b)
-                      col.addView(c, LinearLayout.LayoutParams(-1, -2).apply { topMargin = d(10) })
-                  }
-
-                  col.addView(label(this, "RECENT", 10f, P.txt3, true).apply {
-                      letterSpacing = 0.2f; setPadding(0, d(22), 0, d(8)) })
-                  recentBox = LinearLayout(this); recentBox.orientation = LinearLayout.VERTICAL
-                  col.addView(recentBox)
-
-                  col.addView(label(this, "SYNTAX", 10f, P.txt3, true).apply {
-                      letterSpacing = 0.2f; setPadding(0, d(22), 0, d(8)) })
-                  val legend = LinearLayout(this); legend.orientation = LinearLayout.VERTICAL
-                  val items = arrayOf("opcode" to P.blue, "string" to P.green, "number" to P.amber,
-                      "register" to P.violet, "type" to P.cyan, "keyword" to P.magenta, "label" to P.accent)
-                  val row = LinearLayout(this); row.orientation = LinearLayout.HORIZONTAL
-                  for (it in items) {
-                      val t = label(this, it.first, 10f, it.second, true, true)
-                      t.setPadding(d(8), d(5), d(8), d(5))
-                      t.background = round(P.surface, d(7).toFloat(), P.line, d(1))
-                      row.addView(t, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = d(6) })
-                  }
-                  val hs = HorizontalScrollView(this); hs.isHorizontalScrollBarEnabled = false
-                  hs.addView(row); legend.addView(hs)
-                  col.addView(legend)
-                  sv.addView(col)
-                  return sv
-              }
-
-              private fun renderRecents() {
-                  recentBox.removeAllViews()
-                  val sp = getSharedPreferences("recents", Context.MODE_PRIVATE)
-                  val raw = sp.getString("list", "") ?: ""
-                  val items = raw.split("\n").filter { it.isNotBlank() }
-                  if (items.isEmpty()) {
-                      recentBox.addView(label(this, "No files yet — your opened SWFs will appear here.", 11.5f, P.txt3))
-                      return
-                  }
-                  for (it in items.take(6)) {
-                      val parts = it.split("|")
-                      if (parts.size < 2) continue
-                      val r = LinearLayout(this); r.orientation = LinearLayout.HORIZONTAL
-                      r.gravity = Gravity.CENTER_VERTICAL
-                      r.setPadding(d(13), d(12), d(13), d(12))
-                      r.background = ripple(round(P.surface, d(11).toFloat(), P.line, d(1)), this)
-                      val ic = Icon(this, "file", P.accent)
-                      r.addView(ic, LinearLayout.LayoutParams(d(18), d(18)).apply { rightMargin = d(11) })
-                      val t = label(this, parts[1], 12f, P.txt, true); t.maxLines = 1
-                      r.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
-                      r.addView(Icon(this, "chev", P.txt3), LinearLayout.LayoutParams(d(16), d(16)))
-                      r.setOnClickListener { openUri(Uri.parse(parts[0]), parts[1]) }
-                      recentBox.addView(r, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = d(7) })
+              private fun mark(i: Int) {
+                  tab = i
+                  for (k in 0 until nav.childCount) {
+                      val v = nav.getChildAt(k) as TextView
+                      if (k == i) { v.background = round(T.accent, dp(10).toFloat()); v.setTextColor(Color.WHITE) }
+                      else { v.background = round(T.surface, dp(10).toFloat()); v.setTextColor(T.txt2) }
                   }
               }
 
-              private fun remember(uri: Uri, name: String) {
-                  try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Throwable) {}
-                  val sp = getSharedPreferences("recents", Context.MODE_PRIVATE)
-                  val old = (sp.getString("list", "") ?: "").split("\n").filter { it.isNotBlank() && !it.startsWith(uri.toString()) }
-                  val nw = ArrayList<String>(); nw.add("$uri|$name"); nw.addAll(old)
-                  sp.edit().putString("list", nw.take(8).joinToString("\n")).apply()
-                  renderRecents()
-              }
-
-              // ---------- drawer ----------
-              private fun buildDrawer() {
-                  drawer = LinearLayout(this); drawer.orientation = LinearLayout.VERTICAL
-                  drawer.setBackgroundColor(P.bg2)
-                  val w = min(d(330), (resources.displayMetrics.widthPixels * 0.88f).toInt())
-                  drawer.layoutParams = FrameLayout.LayoutParams(w, -1)
-                  drawer.translationX = -w.toFloat()
-                  drawer.visibility = View.GONE
-                  val head = LinearLayout(this); head.orientation = LinearLayout.HORIZONTAL
-                  head.gravity = Gravity.CENTER_VERTICAL
-                  head.setPadding(d(14), d(14), d(8), d(10))
-                  head.addView(label(this, "EXPLORER", 11f, P.txt3, true).apply { letterSpacing = 0.2f },
-                      LinearLayout.LayoutParams(0, -2, 1f))
-                  treeCount = label(this, "0", 10f, P.accent, true)
-                  head.addView(treeCount)
-                  head.addView(iconBtn("close", 34) { closeDrawer() })
-                  drawer.addView(head)
-                  treeFilter = EditText(this)
-                  treeFilter.hint = "filter classes…"
-                  treeFilter.setHintTextColor(P.txt3)
-                  treeFilter.setTextColor(P.txt)
-                  treeFilter.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                  treeFilter.setSingleLine(true)
-                  treeFilter.background = round(P.surface, d(10).toFloat(), P.line, d(1))
-                  treeFilter.setPadding(d(12), d(10), d(12), d(10))
-                  val flp = LinearLayout.LayoutParams(-1, -2); flp.setMargins(d(12), 0, d(12), d(8))
-                  drawer.addView(treeFilter, flp)
-                  treeFilter.addTextChangedListener(object : TextWatcher {
-                      override fun afterTextChanged(s: Editable?) { rebuildTree() }
-                      override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, dd: Int) {}
-                      override fun onTextChanged(a: CharSequence?, b: Int, c: Int, dd: Int) {}
-                  })
-                  val holder = FrameLayout(this)
-                  treeList = ListView(this)
-                  treeList.divider = null; treeList.isVerticalScrollBarEnabled = false
-                  treeList.setBackgroundColor(Color.TRANSPARENT)
-                  holder.addView(treeList, FrameLayout.LayoutParams(-1, -1))
-                  val bar = VBar(this)
-                  holder.addView(bar, FrameLayout.LayoutParams(d(8), -1).apply { gravity = Gravity.END })
-                  treeList.setOnScrollListener(object : AbsListView.OnScrollListener {
-                      override fun onScrollStateChanged(v: AbsListView?, s: Int) {}
-                      override fun onScroll(v: AbsListView?, f: Int, vc: Int, t: Int) {
-                          if (t > 0) bar.set(f.toFloat() / t, vc.toFloat() / t)
-                      }
-                  })
-                  drawer.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
-                  val foot = LinearLayout(this); foot.orientation = LinearLayout.HORIZONTAL
-                  foot.setPadding(d(12), d(8), d(12), d(12))
-                  val all = label(this, "ALL METHODS", 10.5f, P.accent, true)
-                  all.gravity = Gravity.CENTER
-                  all.setPadding(0, d(10), 0, d(10))
-                  all.background = ripple(round(P.surface, d(9).toFloat(), P.line, d(1)), this)
-                  all.setOnClickListener { showAllMethods() }
-                  foot.addView(all, LinearLayout.LayoutParams(0, -2, 1f))
-                  drawer.addView(foot)
-                  treeList.setOnItemClickListener { _, _, pos, _ ->
-                      val n = shown[pos]
-                      when (n.kind) {
-                          0 -> { if (expanded.contains(n.title)) expanded.remove(n.title) else expanded.add(n.title); rebuildTree() }
-                          1 -> { n.cls?.let { c -> c.methods.forEach { } }; if (expanded.contains(n.cls!!.full)) expanded.remove(n.cls.full) else expanded.add(n.cls.full); rebuildTree() }
-                          2 -> { n.mth?.let { openMethod(it, null, 0) }; closeDrawer() }
-                      }
-                  }
-                  treeList.setOnItemLongClickListener { _, _, pos, _ ->
-                      val n = shown[pos]
-                      val txt = n.mth?.let { it.owner + "." + it.title() } ?: n.cls?.full ?: n.title
-                      copy(txt); snack("copied"); true
+              private fun onTab(i: Int) {
+                  when (i) {
+                      0 -> { mark(0); pick() }
+                      1 -> { mark(1); classScreen() }
+                      2 -> { mark(2); searchScreen() }
+                      3 -> { mark(3); stringScreen() }
+                      4 -> savePick()
                   }
               }
 
-              private fun openDrawer() {
-                  if (Engine.swf == null) { snack("open a SWF first"); return }
-                  rebuildTree()
-                  drawer.visibility = View.VISIBLE; scrim.visibility = View.VISIBLE
-                  scrim.alpha = 0f; scrim.animate().alpha(1f).setDuration(180).start()
-                  drawer.translationX = -drawer.width.toFloat().let { if (it == 0f) -min(d(330), (resources.displayMetrics.widthPixels * 0.88f).toInt()).toFloat() else it }
-                  drawer.animate().translationX(0f).setDuration(220).setInterpolator(android.view.animation.DecelerateInterpolator()).start()
-              }
-
-              private fun closeDrawer() {
-                  if (drawer.visibility != View.VISIBLE) return
-                  val w = drawer.width.toFloat()
-                  drawer.animate().translationX(-w).setDuration(180).withEndAction { drawer.visibility = View.GONE }.start()
-                  scrim.animate().alpha(0f).setDuration(180).withEndAction { scrim.visibility = View.GONE }.start()
-              }
-
-              private fun rebuildTree() {
-                  val q = treeFilter.text.toString().trim()
-                  shown = ArrayList()
-                  if (q.isNotEmpty()) {
-                      for (c in Engine.classes) if (c.full.contains(q, true)) {
-                          shown.add(Node(1, c.full, "${c.methods.size} members", 0, false, c, null, c.methods.size))
-                          if (expanded.contains(c.full)) for (m in c.methods) shown.add(Node(2, m.title(), m.kind, 1, false, null, m))
-                      }
-                  } else {
-                      val groups = LinkedHashMap<String, ArrayList<Cls>>()
-                      for (c in Engine.classes) groups.getOrPut(c.pkg.ifEmpty { "(default)" }) { ArrayList() }.add(c)
-                      for ((pkg, list) in groups) {
-                          val op = expanded.contains(pkg)
-                          shown.add(Node(0, pkg, "${list.size}", 0, op, null, null, list.size))
-                          if (op) for (c in list) {
-                              val co = expanded.contains(c.full)
-                              shown.add(Node(1, c.name, "${c.methods.size}", 1, co, c, null, c.methods.size))
-                              if (co) for (m in c.methods) shown.add(Node(2, m.title(), m.kind, 2, false, null, m))
-                          }
-                      }
-                  }
-                  treeCount.text = "${Engine.classes.size} cls · ${Engine.methods.size} mth"
-                  if (treeAdapter == null) {
-                      treeAdapter = object : BaseAdapter() {
-                          override fun getCount() = shown.size
-                          override fun getItem(p: Int) = shown[p]
-                          override fun getItemId(p: Int) = p.toLong()
-                          override fun getView(p: Int, cv: View?, parent: ViewGroup?): View {
-                              val n = shown[p]
-                              val ctx = this@MainActivity
-                              val row = LinearLayout(ctx); row.orientation = LinearLayout.HORIZONTAL
-                              row.gravity = Gravity.CENTER_VERTICAL
-                              row.setPadding(d(10) + n.depth * d(14), d(9), d(10), d(9))
-                              if (n.kind == 0) {
-                                  row.addView(Icon(ctx, if (n.open) "down" else "chev", P.txt3), LinearLayout.LayoutParams(d(14), d(14)).apply { rightMargin = d(6) })
-                                  row.addView(Icon(ctx, "folder", P.amber), LinearLayout.LayoutParams(d(16), d(16)).apply { rightMargin = d(8) })
-                              } else if (n.kind == 1) {
-                                  row.addView(Icon(ctx, if (n.open) "down" else "chev", P.txt3), LinearLayout.LayoutParams(d(14), d(14)).apply { rightMargin = d(6) })
-                                  row.addView(Badge(ctx, "C", P.cyan).apply { layoutParams = LinearLayout.LayoutParams(d(17), d(17)).apply { rightMargin = d(8) } })
-                              } else {
-                                  val sp = View(ctx); row.addView(sp, LinearLayout.LayoutParams(d(14), d(1)))
-                                  row.addView(Badge(ctx, "M", P.violet).apply { layoutParams = LinearLayout.LayoutParams(d(17), d(17)).apply { rightMargin = d(8) } })
-                              }
-                              val t = label(ctx, n.title, if (n.kind == 2) 11.5f else 12f,
-                                  if (n.kind == 0) P.txt else if (n.kind == 1) P.txt else P.txt2, n.kind != 2, n.kind == 2)
-                              t.maxLines = 1; t.ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
-                              row.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
-                              if (n.kind != 2) {
-                                  val b = label(ctx, n.sub, 9f, P.txt3, false, true)
-                                  row.addView(b)
-                              } else if (n.mth?.dirty == true) {
-                                  row.addView(label(ctx, "●", 10f, P.accent, true))
-                              }
-                              if (active != null && n.mth === active) {
-                                  row.background = round(P.accent and 0x18FFFFFF, d(8).toFloat())
-                              }
-                              return row
-                          }
-                      }
-                      treeList.adapter = treeAdapter
-                  } else treeAdapter!!.notifyDataSetChanged()
-              }
-
-              private fun showAllMethods() {
-                  hits.clear(); hits.addAll(Engine.methods.take(4000))
-                  scope = 0
-                  openSearchUI()
-                  sStat.text = "${hits.size} methods (browse)"
-                  sProg.visibility = View.GONE
-                  bindHits()
-                  closeDrawer()
-              }
-
-              // ---------- search ----------
-              private fun buildSearch() {
-                  searchPane = LinearLayout(this); searchPane.orientation = LinearLayout.VERTICAL
-                  searchPane.setBackgroundColor(P.bg)
-                  val head = LinearLayout(this); head.orientation = LinearLayout.HORIZONTAL
-                  head.gravity = Gravity.CENTER_VERTICAL
-                  head.setPadding(d(8), d(10), d(10), d(8))
-                  head.setBackgroundColor(P.surface)
-                  head.addView(iconBtn("back") { closeSearch() })
-                  sq = EditText(this)
-                  sq.hint = "search code for… premium"
-                  sq.setHintTextColor(P.txt3); sq.setTextColor(P.txt)
-                  sq.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f); sq.setSingleLine(true)
-                  sq.typeface = Typeface.MONOSPACE
-                  sq.background = round(P.bg2, d(10).toFloat(), P.line, d(1))
-                  sq.setPadding(d(12), d(10), d(12), d(10))
-                  sq.imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
-                  sq.setOnEditorActionListener { _, _, _ -> runSearch(); true }
-                  head.addView(sq, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = d(6); rightMargin = d(6) })
-                  val go = label(this, "GO", 11.5f, Color.WHITE, true)
-                  go.gravity = Gravity.CENTER
-                  go.setPadding(d(14), d(10), d(14), d(10))
-                  go.background = ripple(grad(P.accent, P.magenta, d(10).toFloat()), this)
-                  go.setOnClickListener { runSearch() }
-                  accentViews.add { go.background = ripple(grad(P.accent, P.magenta, d(10).toFloat()), this) }
-                  head.addView(go)
-                  searchPane.addView(head)
-
-                  val scopes = LinearLayout(this); scopes.orientation = LinearLayout.HORIZONTAL
-                  scopes.setPadding(d(12), d(10), d(12), d(4))
-                  val names = arrayOf("CODE", "STRINGS", "CLASSES")
-                  val chips = ArrayList<TextView>()
-                  for (i in names.indices) {
-                      val t = label(this, names[i], 10.5f, P.txt3, true)
-                      t.gravity = Gravity.CENTER; t.setPadding(d(14), d(8), d(14), d(8))
-                      t.setOnClickListener { scope = i; paintChips(); hits.clear(); bindHits(); sStat.text = "" }
-                      chips.add(t)
-                      scopes.addView(t, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = d(7) })
-                  }
-                  fun paintChips() {
-                      for (i in chips.indices) {
-                          val on = i == scope
-                          chips[i].background = round(if (on) (P.accent and 0x20FFFFFF) else P.surface, d(9).toFloat(), if (on) P.accent else P.line, d(1))
-                          chips[i].setTextColor(if (on) P.accent else P.txt3)
-                      }
-                  }
-                  accentViews.add { paintChips() }
-                  paintChips()
-                  searchPane.addView(scopes)
-
-                  val opts = LinearLayout(this); opts.orientation = LinearLayout.HORIZONTAL
-                  opts.gravity = Gravity.CENTER_VERTICAL
-                  opts.setPadding(d(12), d(8), d(12), d(8))
-                  opts.addView(toggle("Aa", false) { optCase = it })
-                  opts.addView(toggle("W", false) { optWord = it })
-                  opts.addView(toggle(".*", false) { optRegex = it })
-                  opts.addView(label(this, "quick:", 10f, P.txt3).apply { setPadding(d(4), 0, d(8), 0) })
-                  val qs = HorizontalScrollView(this); qs.isHorizontalScrollBarEnabled = false
-                  val qr = LinearLayout(this); qr.orientation = LinearLayout.HORIZONTAL
-                  for (w in arrayOf("premium", "isPremium", "unlock", "license", "trial", "vip", "purchase", "subscribe", "pro")) {
-                      val t = label(this, w, 10.5f, P.cyan, false, true)
-                      t.setPadding(d(10), d(6), d(10), d(6))
-                      t.background = ripple(round(P.surface, d(8).toFloat(), P.line, d(1)), this)
-                      t.setOnClickListener { sq.setText(w); scope = 0; paintChips(); runSearch() }
-                      qr.addView(t, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = d(6) })
-                  }
-                  qs.addView(qr); opts.addView(qs, LinearLayout.LayoutParams(0, -2, 1f))
-                  searchPane.addView(opts)
-
-                  sProg = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
-                  sProg.max = 100; sProg.visibility = View.GONE
-                  sProg.progressDrawable = round(P.accent, d(2).toFloat())
-                  sProg.setBackgroundColor(P.elev)
-                  searchPane.addView(sProg, LinearLayout.LayoutParams(-1, d(3)))
-                  sStat = label(this, "", 10f, P.txt3, false, true)
-                  sStat.setPadding(d(14), d(8), d(14), d(8))
-                  searchPane.addView(sStat)
-
-                  val holder = FrameLayout(this)
-                  sList = ListView(this); sList.divider = null
-                  sList.isVerticalScrollBarEnabled = false
-                  holder.addView(sList, FrameLayout.LayoutParams(-1, -1))
-                  val vb = VBar(this)
-                  holder.addView(vb, FrameLayout.LayoutParams(d(8), -1).apply { gravity = Gravity.END })
-                  sList.setOnScrollListener(object : AbsListView.OnScrollListener {
-                      override fun onScrollStateChanged(v: AbsListView?, s: Int) {}
-                      override fun onScroll(v: AbsListView?, f: Int, vc: Int, t: Int) { if (t > 0) vb.set(f.toFloat() / t, vc.toFloat() / t) }
-                  })
-                  searchPane.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
-                  sList.setOnItemClickListener { _, _, p, _ ->
-                      val h = hits.getOrNull(p) ?: return@setOnItemClickListener
-                      when (h) {
-                          is Hit -> { lastQuery = sq.text.toString(); closeSearch(); openMethod(h.m, lastQuery, h.line + 1) }
-                          is Mth -> { closeSearch(); openMethod(h, null, 0) }
-                          is SHit -> editString(h)
-                          is Cls -> { closeSearch(); expanded.add(h.pkg); expanded.add(h.full); openDrawer() }
-                      }
-                  }
-                  sList.setOnItemLongClickListener { _, _, p, _ ->
-                      when (val h = hits.getOrNull(p)) {
-                          is Hit -> copy(h.snippet)
-                          is SHit -> copy(h.value)
-                          is Cls -> copy(h.full)
-                          is Mth -> copy(h.owner + "." + h.title())
-                          else -> {}
-                      }
-                      snack("copied"); true
-                  }
-              }
-
-              private fun openSearch(q: String) {
-                  if (Engine.swf == null) { snack("open a SWF first"); return }
-                  openSearchUI()
-                  if (q.isNotEmpty()) { sq.setText(q); runSearch() }
-              }
-
-              private fun openSearchUI() {
-                  searchPane.visibility = View.VISIBLE
-                  searchPane.alpha = 0f; searchPane.translationY = d(18).toFloat()
-                  searchPane.animate().alpha(1f).translationY(0f).setDuration(190).start()
-                  sq.requestFocus()
-                  val im = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                  im.showSoftInput(sq, InputMethodManager.SHOW_IMPLICIT)
-              }
-
-              private fun closeSearch() {
-                  Engine.cancel = true
-                  val im = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                  im.hideSoftInputFromWindow(sq.windowToken, 0)
-                  searchPane.animate().alpha(0f).translationY(d(14).toFloat()).setDuration(150)
-                      .withEndAction { searchPane.visibility = View.GONE }.start()
-              }
-
-              private fun runSearch() {
-                  val q = sq.text.toString().trim()
-                  if (q.isEmpty()) { snack("type something"); return }
-                  val im = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                  im.hideSoftInputFromWindow(sq.windowToken, 0)
-                  Engine.cancel = true
-                  hits.clear(); bindHits()
-                  if (scope == 1) {
-                      for (s in Engine.strings) if (s.value.contains(q, !optCase)) hits.add(s)
-                      sStat.text = "${hits.size} strings"; bindHits(); return
-                  }
-                  if (scope == 2) {
-                      for (c in Engine.classes) if (c.full.contains(q, !optCase)) hits.add(c)
-                      sStat.text = "${hits.size} classes"; bindHits(); return
-                  }
-                  sProg.visibility = View.VISIBLE; sProg.progress = 0
-                  sStat.text = "scanning…"
-                  var last = 0L
-                  Engine.searchCode(q, optCase, optWord, optRegex,
-                      onHit = { h ->
-                          hits.add(h)
-                          val now = System.currentTimeMillis()
-                          if (now - last > 110) { last = now; bindHits(); sStat.text = "${hits.size} hits · scanning" }
-                      },
-                      onProgress = { i, t -> sProg.progress = if (t == 0) 0 else (i * 100 / t); },
-                      onDone = { n ->
-                          sProg.visibility = View.GONE
-                          sStat.text = "$n hits in ${Engine.methods.size} method bodies"
-                          bindHits()
-                      })
-              }
-
-              private fun bindHits() {
-                  if (hitAdapter == null) {
-                      hitAdapter = object : BaseAdapter() {
-                          override fun getCount() = hits.size
-                          override fun getItem(p: Int) = hits[p]
-                          override fun getItemId(p: Int) = p.toLong()
-                          override fun getView(p: Int, cv: View?, parent: ViewGroup?): View {
-                              val ctx = this@MainActivity
-                              val h = hits[p]
-                              val box = LinearLayout(ctx); box.orientation = LinearLayout.VERTICAL
-                              box.setPadding(d(14), d(10), d(14), d(10))
-                              box.background = ripple(round(P.surface, d(11).toFloat(), P.line, d(1)), ctx)
-                              val top = LinearLayout(ctx); top.orientation = LinearLayout.HORIZONTAL
-                              top.gravity = Gravity.CENTER_VERTICAL
-                              when (h) {
-                                  is Hit -> {
-                                      top.addView(Badge(ctx, "M", P.violet).apply { layoutParams = LinearLayout.LayoutParams(d(17), d(17)).apply { rightMargin = d(8) } })
-                                      val t = label(ctx, h.m.owner.substringAfterLast('.') + " · " + h.m.title(), 11.5f, P.txt, true)
-                                      t.maxLines = 1; t.ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
-                                      top.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
-                                      top.addView(label(ctx, "L${h.line + 1}", 9.5f, P.accent, true, true))
-                                      box.addView(top)
-                                      val sn = SpannableStringBuilder(h.snippet)
-                                      val nee = sq.text.toString()
-                                      if (nee.isNotEmpty()) {
-                                          val hay = sn.toString().lowercase(); val nl = nee.lowercase()
-                                          var i = hay.indexOf(nl)
-                                          var g = 0
-                                          while (i >= 0 && g++ < 50) {
-                                              sn.setSpan(BackgroundColorSpan(P.accent and 0x55FFFFFF), i, i + nl.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                                              sn.setSpan(ForegroundColorSpan(Color.WHITE), i, i + nl.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
-                                              i = hay.indexOf(nl, i + nl.length)
-                                          }
-                                      }
-                                      val s = label(ctx, "", 10.5f, P.txt2, false, true); s.text = sn
-                                      s.maxLines = 2; s.ellipsize = android.text.TextUtils.TruncateAt.END
-                                      s.setPadding(0, d(6), 0, 0)
-                                      box.addView(s)
-                                      box.addView(label(ctx, h.m.owner, 9f, P.txt3, false, true).apply { setPadding(0, d(4), 0, 0); maxLines = 1 })
-                                  }
-                                  is Mth -> {
-                                      top.addView(Badge(ctx, "M", P.violet).apply { layoutParams = LinearLayout.LayoutParams(d(17), d(17)).apply { rightMargin = d(8) } })
-                                      top.addView(label(ctx, h.title(), 11.5f, P.txt, true, true), LinearLayout.LayoutParams(0, -2, 1f))
-                                      box.addView(top)
-                                      box.addView(label(ctx, h.owner, 9.5f, P.txt3, false, true).apply { setPadding(0, d(4), 0, 0) })
-                                  }
-                                  is SHit -> {
-                                      top.addView(Badge(ctx, "S", P.green).apply { layoutParams = LinearLayout.LayoutParams(d(17), d(17)).apply { rightMargin = d(8) } })
-                                      top.addView(label(ctx, "#" + h.idx, 10f, P.green, true, true), LinearLayout.LayoutParams(0, -2, 1f))
-                                      box.addView(top)
-                                      val v = label(ctx, h.value.ifEmpty { "(empty)" }, 11f, P.txt2, false, true)
-                                      v.maxLines = 3; v.setPadding(0, d(6), 0, 0); box.addView(v)
-                                  }
-                                  is Cls -> {
-                                      top.addView(Badge(ctx, "C", P.cyan).apply { layoutParams = LinearLayout.LayoutParams(d(17), d(17)).apply { rightMargin = d(8) } })
-                                      top.addView(label(ctx, h.name, 11.5f, P.txt, true), LinearLayout.LayoutParams(0, -2, 1f))
-                                      top.addView(label(ctx, "${h.methods.size}", 9.5f, P.txt3, true, true))
-                                      box.addView(top)
-                                      box.addView(label(ctx, h.pkg.ifEmpty { "(default)" }, 9.5f, P.txt3, false, true).apply { setPadding(0, d(4), 0, 0) })
-                                  }
-                              }
-                              val wrap = FrameLayout(ctx)
-                              wrap.setPadding(d(10), d(3), d(10), d(3))
-                              wrap.addView(box)
-                              return wrap
-                          }
-                      }
-                      sList.adapter = hitAdapter
-                  } else hitAdapter!!.notifyDataSetChanged()
-              }
-
-              private fun editString(h: SHit) {
-                  val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL
-                  box.setPadding(d(20), d(18), d(20), d(12))
-                  box.background = round(P.surface, d(16).toFloat(), P.line, d(1))
-                  box.addView(label(this, "STRING #${h.idx}", 10f, P.green, true).apply { letterSpacing = 0.15f })
-                  val e = EditText(this); e.setText(h.value); e.setTextColor(P.txt)
-                  e.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f); e.typeface = Typeface.MONOSPACE
-                  e.background = round(P.bg2, d(10).toFloat(), P.line, d(1))
-                  e.setPadding(d(12), d(11), d(12), d(11)); e.minLines = 2; e.maxLines = 6
-                  box.addView(e, LinearLayout.LayoutParams(-1, -2).apply { topMargin = d(12) })
-                  val row = LinearLayout(this); row.orientation = LinearLayout.HORIZONTAL
-                  row.setPadding(0, d(14), 0, 0)
-                  val cancel = label(this, "CANCEL", 11f, P.txt3, true)
-                  cancel.gravity = Gravity.CENTER; cancel.setPadding(d(16), d(11), d(16), d(11))
-                  val ok = label(this, "APPLY", 11f, Color.WHITE, true)
-                  ok.gravity = Gravity.CENTER; ok.setPadding(d(20), d(11), d(20), d(11))
-                  ok.background = grad(P.accent, P.magenta, d(10).toFloat())
-                  row.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-                  row.addView(cancel); row.addView(ok)
-                  box.addView(row)
-                  val scrim2 = View(this); scrim2.setBackgroundColor(0xB0000000.toInt())
-                  root.addView(scrim2, FrameLayout.LayoutParams(-1, -1))
-                  val lp = FrameLayout.LayoutParams(-1, -2)
-                  lp.gravity = Gravity.CENTER; lp.leftMargin = d(20); lp.rightMargin = d(20)
-                  root.addView(box, lp)
-                  fun close() { root.removeView(box); root.removeView(scrim2) }
-                  scrim2.setOnClickListener { close() }
-                  cancel.setOnClickListener { close() }
-                  ok.setOnClickListener {
-                      try { Engine.setString(h.idx, e.text.toString()); snack("string updated"); updateStatus(); close() }
-                      catch (t: Throwable) { snack("failed: " + t.message) }
-                  }
-              }
-
-              // ---------- editor ----------
-              private fun showEmpty() { empty.visibility = View.VISIBLE; editor.visibility = View.GONE }
-
-              private fun openMethod(m: Mth, q: String?, line: Int) {
-                  loadPane.visibility = View.VISIBLE; loadTxt.text = "Disassembling"; loadBar.progress = 40
-                  Thread {
-                      val txt = try { Engine.textOf(m) } catch (t: Throwable) { "; error: " + t.message }
-                      runOnUiThread {
-                          loadPane.visibility = View.GONE
-                          empty.visibility = View.GONE; editor.visibility = View.VISIBLE
-                          active = m
-                          if (!tabs.contains(m)) { tabs.add(m); if (tabs.size > 12) tabs.removeAt(0) }
-                          lastQuery = q ?: ""
-                          editor.load(txt, q, optCase)
-                          renderTabs()
-                          crumb.text = m.owner.replace('.', ' › ') + "  ›  " + m.title()
-                          statusR.text = "${Engine.methods.size} mth · ${Engine.strings.size} str"
-                          matchLines.clear()
-                          if (!q.isNullOrEmpty()) {
-                              val ls = txt.split('\n')
-                              for ((i, l) in ls.withIndex()) if (l.contains(q, !optCase)) matchLines.add(i + 1)
-                              matchIdx = (matchLines.indexOf(line)).coerceAtLeast(0)
-                              findBar.visibility = View.VISIBLE
-                              updateFind()
-                          } else findBar.visibility = View.GONE
-                          if (line > 0) editor.gotoLine(line)
-                          updateStatus()
-                      }
-                  }.start()
-              }
-
-              private fun reloadEditor(q: String?) {
-                  val m = active ?: return
-                  editor.load(editor.raw(), q, optCase)
-              }
-
-              private fun updateFind() {
-                  findCount.text = if (matchLines.isEmpty()) "0 / 0" else "${matchIdx + 1} / ${matchLines.size}"
-              }
-
-              private fun stepMatch(d: Int) {
-                  if (matchLines.isEmpty()) return
-                  matchIdx = (matchIdx + d + matchLines.size) % matchLines.size
-                  updateFind(); editor.gotoLine(matchLines[matchIdx])
-              }
-
-              private fun renderTabs() {
-                  tabRow.removeAllViews()
-                  tabScroll.visibility = if (tabs.isEmpty()) View.GONE else View.VISIBLE
-                  for (m in tabs) {
-                      val on = m === active
-                      val t = LinearLayout(this); t.orientation = LinearLayout.HORIZONTAL
-                      t.gravity = Gravity.CENTER_VERTICAL
-                      t.setPadding(d(12), d(8), d(8), d(8))
-                      t.background = round(if (on) P.elev else P.surface, d(9).toFloat(), if (on) P.accent else P.line, d(1))
-                      val nm = label(this, m.title() + if (m.dirty) " ●" else "", 11f, if (on) P.txt else P.txt3, on, true)
-                      nm.maxLines = 1
-                      t.addView(nm, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = d(6) })
-                      val x = Icon(this, "close", if (on) P.txt2 else P.txt3)
-                      x.setOnClickListener {
-                          tabs.remove(m)
-                          if (active === m) { active = null; if (tabs.isNotEmpty()) openMethod(tabs.last(), null, 0) else { showEmpty(); crumb.text = "—"; findBar.visibility = View.GONE } }
-                          renderTabs()
-                      }
-                      t.addView(x, LinearLayout.LayoutParams(d(14), d(14)))
-                      t.setOnClickListener { if (active !== m) openMethod(m, null, 0) }
-                      tabRow.addView(t, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = d(6) })
-                  }
-              }
-
-              private fun applyEdit() {
-                  val m = active ?: run { snack("nothing open"); return }
-                  loadPane.visibility = View.VISIBLE; loadTxt.text = "Re-assembling"; loadBar.progress = 60
-                  val src = editor.raw()
-                  Thread {
-                      val err = try { Engine.apply(m, src); null } catch (t: Throwable) { t }
-                      runOnUiThread {
-                          loadPane.visibility = View.GONE
-                          if (err == null) { snack("p-code applied ✓"); renderTabs(); updateStatus(); treeAdapter?.notifyDataSetChanged() }
-                          else snack("parse failed: " + (err.cause?.message ?: err.message))
-                      }
-                  }.start()
-              }
-
-              private fun updateStatus() {
-                  val n = Engine.edits
-                  if (n > 0) {
-                      modPill.text = "$n EDIT" + if (n > 1) "S" else ""
-                      modPill.setTextColor(P.amber)
-                      modPill.background = round(0x22FFD166, d(6).toFloat(), P.amber and 0x66FFFFFF, d(1))
-                      saveBadge.visibility = View.VISIBLE; saveBadge.text = n.toString()
-                  } else {
-                      modPill.text = "SAVED"; modPill.setTextColor(P.green)
-                      modPill.background = round(0x229BE564, d(6).toFloat(), P.green and 0x66FFFFFF, d(1))
-                      saveBadge.visibility = View.GONE
-                  }
-              }
-
-              // ---------- io ----------
               private fun pick() {
                   val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
-                  i.addCategory(Intent.CATEGORY_OPENABLE); i.type = "*/*"
-                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                  i.addCategory(Intent.CATEGORY_OPENABLE)
+                  i.type = "*/*"
                   startActivityForResult(i, 1)
               }
 
-              private fun doSave() {
-                  if (Engine.swf == null) { snack("nothing to save"); return }
+              private fun savePick() {
+                  if (E.swf == null) { toast("open a file first"); return }
                   val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
-                  i.addCategory(Intent.CATEGORY_OPENABLE); i.type = "*/*"
-                  i.putExtra(Intent.EXTRA_TITLE, Engine.fileName.removeSuffix(".swf") + "-mod.swf")
+                  i.addCategory(Intent.CATEGORY_OPENABLE)
+                  i.type = "*/*"
+                  i.putExtra(Intent.EXTRA_TITLE, E.name.removeSuffix(".swf") + "-mod.swf")
                   startActivityForResult(i, 2)
-              }
-
-              private fun openUri(uri: Uri, name: String) {
-                  loadPane.visibility = View.VISIBLE
-                  loadTxt.text = "Opening"; loadBar.progress = 4
-                  Thread {
-                      try {
-                          val bytes = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
-                          Engine.open(bytes, name) { s, p -> runOnUiThread { loadTxt.text = s; loadBar.progress = p } }
-                          runOnUiThread {
-                              remember(uri, name)
-                              titleTv.text = name
-                              subTv.text = "SWF ${Engine.version} · ${Engine.compression} · AS3 · ${Engine.docClass}"
-                              statusR.text = "${Engine.methods.size} mth · ${Engine.strings.size} str"
-                              loadPane.visibility = View.GONE
-                              tabs.clear(); active = null; renderTabs()
-                              showEmpty(); updateStatus()
-                              snack("${Engine.classes.size} classes · ${Engine.methods.size} methods")
-                              val doc = Engine.classes.firstOrNull { it.name == Engine.docClass }
-                              if (doc != null && doc.methods.isNotEmpty()) openMethod(doc.methods[0], null, 0)
-                              else openDrawer()
-                          }
-                      } catch (t: Throwable) {
-                          runOnUiThread { loadPane.visibility = View.GONE; snack("open failed: " + t.message) }
-                      }
-                  }.start()
               }
 
               override fun onActivityResult(req: Int, res: Int, data: Intent?) {
                   super.onActivityResult(req, res, data)
                   if (res != RESULT_OK) return
                   val uri = data?.data ?: return
-                  if (req == 1) {
-                      val nm = uri.lastPathSegment?.substringAfterLast('/') ?: "file.swf"
-                      openUri(uri, nm)
+                  if (req == 1) bg {
+                      say("reading...")
+                      val bytes = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+                      val nm = uri.lastPathSegment?.substringAfterLast('/') ?: "game.swf"
+                      E.open(bytes, nm)
+                      say("building index...")
+                      E.buildIndex { a, b -> say("index " + a + "/" + b) }
+                      runOnUiThread {
+                          title.text = E.name
+                          mark(1); classScreen()
+                      }
+                      say(E.classes().size.toString() + " classes | " + E.index.size + " methods indexed")
                   }
-                  if (req == 2) {
-                      loadPane.visibility = View.VISIBLE; loadTxt.text = "Writing SWF"; loadBar.progress = 70
-                      Thread {
-                          val err = try { contentResolver.openOutputStream(uri)!!.use { Engine.save(it) }; null } catch (t: Throwable) { t }
+                  if (req == 2) bg {
+                      say("saving...")
+                      contentResolver.openOutputStream(uri)!!.use { E.save(it) }
+                      say("saved OK")
+                  }
+              }
+
+              private fun input(hint: String): EditText {
+                  val e = EditText(this)
+                  e.hint = hint
+                  e.setHintTextColor(T.txt3)
+                  e.setTextColor(T.txt)
+                  e.textSize = 13f
+                  e.setSingleLine(true)
+                  e.setPadding(dp(12), dp(9), dp(12), dp(9))
+                  e.background = round(T.card, dp(10).toFloat())
+                  return e
+              }
+
+              private fun button(text: String, color: Int, f: () -> Unit): Button {
+                  val b = Button(this)
+                  b.text = text
+                  b.textSize = 12f
+                  b.setAllCaps(false)
+                  b.setTextColor(Color.WHITE)
+                  b.background = round(color, dp(10).toFloat())
+                  b.setPadding(dp(14), dp(8), dp(14), dp(8))
+                  b.setOnClickListener { f() }
+                  return b
+              }
+
+              private fun list(rows: List<Pair<String, String>>, click: (Int) -> Unit): ListView {
+                  val lv = ListView(this)
+                  lv.divider = ColorDrawable(T.line)
+                  lv.dividerHeight = dp(1)
+                  lv.setBackgroundColor(T.bg)
+                  lv.adapter = object : BaseAdapter() {
+                      override fun getCount(): Int = rows.size
+                      override fun getItem(p: Int): Any = rows[p]
+                      override fun getItemId(p: Int): Long = p.toLong()
+                      override fun getView(p: Int, cv: View?, parent: ViewGroup?): View {
+                          val tv = (cv as? TextView) ?: TextView(this@MainActivity)
+                          tv.text = rows[p].first + "\n" + rows[p].second
+                          tv.setTextColor(T.txt)
+                          tv.textSize = 12f
+                          tv.setPadding(dp(14), dp(10), dp(14), dp(10))
+                          tv.setBackgroundColor(T.card)
+                          return tv
+                      }
+                  }
+                  lv.setOnItemClickListener { _, _, p, _ -> click(p) }
+                  return lv
+              }
+
+              private fun welcome() {
+                  content.removeAllViews()
+                  val l = LinearLayout(this)
+                  l.orientation = LinearLayout.VERTICAL
+                  l.gravity = Gravity.CENTER
+                  val a = TextView(this)
+                  a.text = "SWF Editor"
+                  a.setTextColor(T.txt); a.textSize = 24f; a.gravity = Gravity.CENTER
+                  a.setTypeface(null, Typeface.BOLD)
+                  val b2 = TextView(this)
+                  b2.text = "search inside p-code  |  edit  |  save"
+                  b2.setTextColor(T.txt3); b2.textSize = 12f; b2.gravity = Gravity.CENTER
+                  b2.setPadding(0, dp(6), 0, dp(20))
+                  l.addView(a); l.addView(b2)
+                  l.addView(button("Open SWF file", T.accent) { pick() })
+                  content.addView(l)
+              }
+
+              private fun classScreen() {
+                  if (E.swf == null) { welcome(); return }
+                  content.removeAllViews()
+                  val all = E.classes()
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  val f = input("filter classes...")
+                  val lp = LinearLayout.LayoutParams(-1, -2)
+                  lp.setMargins(dp(12), dp(10), dp(12), dp(8))
+                  box.addView(f, lp)
+                  val holder = FrameLayout(this)
+                  box.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
+                  fun render(q: String) {
+                      val sel = all.filter { it.full.lowercase().contains(q.lowercase()) }
+                      holder.removeAllViews()
+                      holder.addView(list(sel.map { Pair(it.simple, it.pkg) }) { i -> methodScreen(sel[i]) })
+                  }
+                  render("")
+                  f.addTextChangedListener(object : TextWatcher {
+                      override fun afterTextChanged(s: Editable?) { render(s?.toString() ?: "") }
+                      override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                      override fun onTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                  })
+                  content.addView(box)
+                  say(all.size.toString() + " classes")
+              }
+
+              private fun methodScreen(c: Cls) {
+                  content.removeAllViews()
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  val head = LinearLayout(this)
+                  head.orientation = LinearLayout.HORIZONTAL
+                  head.setPadding(dp(12), dp(10), dp(12), dp(8))
+                  head.addView(button("Back", T.card) { classScreen() })
+                  val t = TextView(this)
+                  t.text = "  " + c.full
+                  t.setTextColor(T.accent); t.textSize = 13f; t.gravity = Gravity.CENTER_VERTICAL
+                  head.addView(t)
+                  box.addView(head)
+                  val holder = FrameLayout(this)
+                  box.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
+                  content.addView(box)
+                  say("loading methods...")
+                  bg {
+                      val ms = E.methodsOf(c)
+                      runOnUiThread {
+                          holder.addView(list(ms.map { Pair(it.label, "method #" + it.mi) }) { i ->
+                              openEditor(ms[i], c.full + " :: " + ms[i].label, 0, "")
+                          })
+                          say(c.simple + ": " + ms.size + " methods")
+                      }
+                  }
+              }
+
+              private fun searchScreen() {
+                  if (E.swf == null) { welcome(); return }
+                  content.removeAllViews()
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  row.setPadding(dp(12), dp(10), dp(12), dp(6))
+                  val q = input("word inside code, e.g. premium")
+                  row.addView(q, LinearLayout.LayoutParams(0, -2, 1f))
+                  val go = button("Go", T.accent) { }
+                  val rp = LinearLayout.LayoutParams(-2, -2)
+                  rp.setMargins(dp(8), 0, 0, 0)
+                  row.addView(go, rp)
+                  box.addView(row)
+                  val pb = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
+                  pb.max = 100
+                  box.addView(pb, LinearLayout.LayoutParams(-1, dp(3)))
+                  val info = TextView(this)
+                  info.setTextColor(T.ok); info.textSize = 11f
+                  info.setPadding(dp(14), dp(4), dp(14), dp(6))
+                  info.text = "searches the p-code text of every method"
+                  box.addView(info)
+                  val holder = FrameLayout(this)
+                  box.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
+                  content.addView(box)
+
+                  go.setOnClickListener {
+                      val text = q.text.toString().trim()
+                      if (text.isEmpty()) return@setOnClickListener
+                      holder.removeAllViews()
+                      info.text = "searching..."
+                      val found = ArrayList<Hit>()
+                      bg {
+                          val n = E.searchCode(text, 400,
+                              { a, b -> runOnUiThread { pb.progress = if (b == 0) 0 else a * 100 / b } },
+                              { h -> found.add(h) })
                           runOnUiThread {
-                              loadPane.visibility = View.GONE
-                              if (err == null) { snack("saved ✓"); updateStatus(); for (m in Engine.methods) m.dirty = false; renderTabs() }
-                              else snack("save failed: " + err.message)
+                              pb.progress = 100
+                              info.text = n.toString() + " matches in code"
+                              holder.addView(list(found.map {
+                                  Pair(it.cls + "  ::  " + it.label + "  :" + it.line, it.text)
+                              }) { i ->
+                                  val h = found[i]
+                                  openEditor(h.m, h.cls + " :: " + h.label, h.line, text)
+                              })
                           }
-                      }.start()
+                      }
                   }
               }
 
-              private fun showMenu() {
-                  val box = LinearLayout(this); box.orientation = LinearLayout.VERTICAL
-                  box.setPadding(d(8), d(8), d(8), d(8))
-                  box.background = round(P.elev, d(14).toFloat(), P.line, d(1))
-                  val items = arrayOf("Apply p-code edit" to { applyEdit() },
-                      "Explorer" to { openDrawer() },
-                      "Search code" to { openSearch("premium") },
-                      "Copy current path" to { active?.let { copy(it.owner + "." + it.title()); snack("copied") } },
-                      "Clear text cache" to { for (m in Engine.methods) if (!m.dirty) m.text = null; Engine.indexedCount = 0; snack("cache cleared") },
-                      "Diagnostics" to { showDiag() })
-                  val scrim2 = View(this); scrim2.setBackgroundColor(0xA0000000.toInt())
-                  root.addView(scrim2, FrameLayout.LayoutParams(-1, -1))
-                  val lp = FrameLayout.LayoutParams(d(230), -2)
-                  lp.gravity = Gravity.END or Gravity.TOP; lp.topMargin = d(56); lp.rightMargin = d(10)
-                  fun close() { root.removeView(box); root.removeView(scrim2) }
-                  for (it in items) {
-                      val t = label(this, it.first, 12f, P.txt, false)
-                      t.setPadding(d(14), d(12), d(14), d(12))
-                      t.background = ripple(round(0, d(8).toFloat()), this)
-                      t.setOnClickListener { close(); it.second() }
-                      box.addView(t, LinearLayout.LayoutParams(-1, -2))
+              private fun stringScreen() {
+                  if (E.swf == null) { welcome(); return }
+                  content.removeAllViews()
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+                  val row = LinearLayout(this)
+                  row.orientation = LinearLayout.HORIZONTAL
+                  row.setPadding(dp(12), dp(10), dp(12), dp(6))
+                  val q = input("search string constants")
+                  row.addView(q, LinearLayout.LayoutParams(0, -2, 1f))
+                  val go = button("Go", T.accent) { }
+                  val rp = LinearLayout.LayoutParams(-2, -2)
+                  rp.setMargins(dp(8), 0, 0, 0)
+                  row.addView(go, rp)
+                  box.addView(row)
+                  val holder = FrameLayout(this)
+                  box.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
+                  content.addView(box)
+                  go.setOnClickListener {
+                      val text = q.text.toString().trim()
+                      if (text.isEmpty()) return@setOnClickListener
+                      bg {
+                          val r = E.strings(text, 400)
+                          runOnUiThread {
+                              holder.removeAllViews()
+                              holder.addView(list(r.map { Pair("#" + it.first, it.second) }) { })
+                              say(r.size.toString() + " strings")
+                          }
+                      }
                   }
-                  root.addView(box, lp)
-                  scrim2.setOnClickListener { close() }
               }
 
-              private fun showDiag() {
-                  val sv = ScrollView(this); sv.setBackgroundColor(P.bg2)
-                  val t = label(this, "ENGINE\n\nclasses: ${Engine.classes.size}\nmethods: ${Engine.methods.size}\nstrings: ${Engine.strings.size}\nabc tags: ${Engine.abcs.size}\nindexed: ${Engine.indexedCount}\nversion: ${Engine.version}\ndoc: ${Engine.docClass}\n\n${Engine.diag}", 11f, P.txt2, false, true)
-                  t.setPadding(d(18), d(18), d(18), d(40)); t.setTextIsSelectable(true)
-                  sv.addView(t)
-                  val lp = FrameLayout.LayoutParams(-1, -1); lp.topMargin = d(60)
-                  root.addView(sv, lp)
-                  val x = iconBtn("close") { root.removeView(sv); root.removeView(it) }
-                  sv.setOnClickListener { root.removeView(sv) }
+              private fun openEditor(m: Mth, label: String, line: Int, query: String) {
+                  cur = m; curName = label; pendingLine = line; pendingQuery = query
+                  hits.clear(); hitAt = -1
+                  content.removeAllViews()
+                  val box = LinearLayout(this)
+                  box.orientation = LinearLayout.VERTICAL
+
+                  val head = LinearLayout(this)
+                  head.orientation = LinearLayout.HORIZONTAL
+                  head.setPadding(dp(10), dp(8), dp(10), dp(4))
+                  head.addView(button("Back", T.card) { classScreen() })
+                  val t = TextView(this)
+                  t.text = "  " + label
+                  t.setTextColor(T.accent); t.textSize = 11f
+                  t.gravity = Gravity.CENTER_VERTICAL
+                  t.maxLines = 2
+                  head.addView(t, LinearLayout.LayoutParams(0, -2, 1f))
+                  box.addView(head)
+
+                  val sr = LinearLayout(this)
+                  sr.orientation = LinearLayout.HORIZONTAL
+                  sr.setPadding(dp(10), dp(2), dp(10), dp(6))
+                  val sq = input("find in this code")
+                  sr.addView(sq, LinearLayout.LayoutParams(0, -2, 1f))
+                  hitLbl = TextView(this)
+                  hitLbl!!.text = "0/0"
+                  hitLbl!!.setTextColor(T.warn)
+                  hitLbl!!.textSize = 11f
+                  hitLbl!!.gravity = Gravity.CENTER
+                  hitLbl!!.setPadding(dp(8), 0, dp(8), 0)
+                  sr.addView(hitLbl)
+                  sr.addView(button("<", T.card) { jump(-1) })
+                  sr.addView(button(">", T.card) { jump(1) })
+                  box.addView(sr)
+
+                  val e = EditText(this)
+                  e.setTextColor(T.cTxt)
+                  e.textSize = 11f
+                  e.typeface = Typeface.MONOSPACE
+                  e.setBackgroundColor(T.surface)
+                  e.setPadding(dp(12), dp(10), dp(12), dp(10))
+                  e.gravity = Gravity.TOP or Gravity.START
+                  e.isVerticalScrollBarEnabled = true
+                  e.setTextIsSelectable(true)
+                  e.setHorizontallyScrolling(false)
+                  ed = e
+                  box.addView(e, LinearLayout.LayoutParams(-1, 0, 1f))
+
+                  val act = LinearLayout(this)
+                  act.orientation = LinearLayout.HORIZONTAL
+                  act.setPadding(dp(10), dp(6), dp(10), dp(8))
+                  act.addView(button("Format", T.card) { reformat() })
+                  act.addView(button("Apply", T.ok) { applyCode() })
+                  act.addView(button("Save SWF", T.accent) { savePick() })
+                  box.addView(act)
+
+                  content.addView(box)
+                  say("loading code...")
+
+                  sq.addTextChangedListener(object : TextWatcher {
+                      override fun afterTextChanged(s: Editable?) { findNow(s?.toString() ?: "") }
+                      override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                      override fun onTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                  })
+
+                  bg {
+                      val raw = E.pcode(m)
+                      val txt = Fmt.tidy(raw)
+                      runOnUiThread {
+                          e.setText(Fmt.paint(txt))
+                          say(label + "  |  " + txt.split("\n").size + " lines")
+                          if (query.isNotEmpty()) { sq.setText(query); findNow(query); jumpToLine(line) }
+                      }
+                  }
               }
 
-              private fun copy(s: String) {
-                  val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                  cm.setPrimaryClip(android.content.ClipData.newPlainText("swf", s))
+              private fun findNow(q: String) {
+                  val e = ed ?: return
+                  hits.clear(); hitAt = -1
+                  val t = e.text.toString()
+                  if (q.isNotEmpty()) {
+                      val lt = t.lowercase()
+                      val lq = q.lowercase()
+                      var i = lt.indexOf(lq)
+                      while (i >= 0 && hits.size < 4000) {
+                          hits.add(IntRange(i, i + q.length - 1))
+                          i = lt.indexOf(lq, i + 1)
+                      }
+                  }
+                  repaint()
               }
 
-              private var snackRun = 0
-              private fun snack(msg: String) {
-                  snackTv.text = msg
-                  snackTv.visibility = View.VISIBLE
-                  snackTv.alpha = 0f; snackTv.translationY = d(10).toFloat()
-                  snackTv.animate().alpha(1f).translationY(0f).setDuration(150).start()
-                  val id = ++snackRun
-                  H.postDelayed({
-                      if (id == snackRun) snackTv.animate().alpha(0f).setDuration(220)
-                          .withEndAction { snackTv.visibility = View.GONE }.start()
-                  }, 2200)
+              private fun repaint() {
+                  val e = ed ?: return
+                  val t = e.text.toString()
+                  val sel = e.selectionStart
+                  val sp = Fmt.paint(t)
+                  for (k in hits.indices) {
+                      val r = hits[k]
+                      if (r.last >= t.length) continue
+                      val col = if (k == hitAt) T.hitNow else T.hit
+                      sp.setSpan(BackgroundColorSpan(col), r.first, r.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  }
+                  e.setText(sp)
+                  if (sel >= 0 && sel <= e.text.length) e.setSelection(sel)
+                  hitLbl?.text = if (hits.isEmpty()) "0/0" else (hitAt + 1).toString() + "/" + hits.size
               }
 
-              override fun onBackPressed() {
-                  when {
-                      searchPane.visibility == View.VISIBLE -> closeSearch()
-                      drawer.visibility == View.VISIBLE -> closeDrawer()
-                      else -> super.onBackPressed()
+              private fun jump(d: Int) {
+                  if (hits.isEmpty()) return
+                  val n = hits.size
+                  hitAt = ((hitAt + d) % n + n) % n
+                  repaint()
+                  scrollToHit()
+              }
+
+              private fun jumpToLine(line: Int) {
+                  val e = ed ?: return
+                  if (hits.isEmpty()) return
+                  val t = e.text.toString()
+                  var best = 0
+                  for (k in hits.indices) {
+                      val ln = t.substring(0, hits[k].first).count { ch -> ch == '\n' } + 1
+                      if (ln >= line) { best = k; break }
+                  }
+                  hitAt = best
+                  repaint()
+                  scrollToHit()
+              }
+
+              private fun scrollToHit() {
+                  val e = ed ?: return
+                  if (hitAt < 0 || hitAt >= hits.size) return
+                  val off = hits[hitAt].first
+                  e.setSelection(off, hits[hitAt].last + 1)
+                  e.requestFocus()
+                  e.post {
+                      val lay = e.layout ?: return@post
+                      val ln = lay.getLineForOffset(off)
+                      val y = lay.getLineTop(ln) - e.height / 3
+                      e.scrollTo(0, if (y < 0) 0 else y)
+                  }
+              }
+
+              private fun reformat() {
+                  val e = ed ?: return
+                  val t = Fmt.tidy(e.text.toString())
+                  e.setText(Fmt.paint(t))
+                  val q = pendingQuery
+                  if (q.isNotEmpty()) findNow(q)
+                  toast("formatted")
+              }
+
+              private fun applyCode() {
+                  val m = cur ?: return
+                  val e = ed ?: return
+                  val text = e.text.toString()
+                  say("applying...")
+                  bg {
+                      E.apply(m, text)
+                      say("applied - now Save SWF")
+                      runOnUiThread { toast("applied") }
                   }
               }
           }
           '''
 
+          F['.gitignore'] = r'''
+          .gradle/
+          build/
+          app/build/
+          app/libs/
+          local.properties
+          '''
           for path, text in F.items():
-              dd = os.path.dirname(path)
-              if dd: os.makedirs(dd, exist_ok=True)
+              d = os.path.dirname(path)
+              if d: os.makedirs(d, exist_ok=True)
               open(path, 'w', encoding='utf-8').write(text.lstrip('\n'))
               print('wrote', path)
           PY
 
-      - name: AWT stubs
+      - name: Build AWT stubs
         run: |
           set -euo pipefail
           mkdir -p /tmp/stubs/src/java/awt /tmp/stubs/out
@@ -1881,7 +1075,7 @@ jobs:
           javac --release 8 -nowarn -d /tmp/stubs/out $(find /tmp/stubs/src -name '*.java')
           jar cf /tmp/000-awt-stubs.jar -C /tmp/stubs/out .
 
-      - name: Fetch FFDec
+      - name: Download FFDec
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1931,6 +1125,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: swf-studio
+          name: swf-editor
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: warn

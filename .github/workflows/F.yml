@@ -1,4 +1,4 @@
-name: Find table users
+name: Deep scan libCore
 
 on:
   workflow_dispatch:
@@ -6,129 +6,191 @@ on:
       so:
         required: true
         default: 'libCore.so'
-      slot:
-        description: 'VA of the function-pointer slot'
-        required: true
-        default: '0xe34710'
-      span:
-        description: 'bytes around slot to inspect'
-        required: true
-        default: '0x400'
 
 jobs:
   scan:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Dump table and find references
+      - name: Full analysis
         env:
           SO: ${{ inputs.so }}
-          SLOT: ${{ inputs.slot }}
-          SPAN: ${{ inputs.span }}
         run: |
           mkdir -p docs
           python3 - <<'PY'
-          import os, struct
+          import os, re, struct
           b = open(os.environ['SO'],'rb').read()
-          SLOT = int(os.environ['SLOT'],16)
-          SPAN = int(os.environ['SPAN'],16)
           u16 = lambda o: struct.unpack_from('<H', b, o)[0]
           u32 = lambda o: struct.unpack_from('<I', b, o)[0]
+
           phoff, phentsz, phnum = u32(0x1C), u16(0x2A), u16(0x2C)
           segs=[]
           for i in range(phnum):
               o=phoff+i*phentsz
-              if u32(o)!=1: continue
-              segs.append((u32(o+4),u32(o+8),u32(o+16),u32(o+24)))
+              if u32(o)==1: segs.append((u32(o+4),u32(o+8),u32(o+16),u32(o+24)))
           def v2o(v):
               for off,va,fsz,fl in segs:
                   if va<=v<va+fsz: return off+(v-va)
-              return None
           def o2v(o):
               for off,va,fsz,fl in segs:
                   if off<=o<off+fsz: return va+(o-off)
-              return None
           EX=[s for s in segs if s[3]&1]
-          def is_code(v): return any(va<=v<va+fsz for off,va,fsz,fl in EX)
 
-          LO, HI = SLOT-SPAN, SLOT+SPAN
-          L=['# Table analysis','',
-             'slot VA `%s` (file `%s`)'%(hex(SLOT),hex(v2o(SLOT) or 0)),
-             'window `%s .. %s`'%(hex(LO),hex(HI)),'',
-             '## Pointer table dump','',
-             '| VA | value | target bytes | kind |','|---|---|---|---|']
-          o=v2o(LO)
-          end=v2o(HI)
-          while o is not None and end is not None and o+4<=end:
-              v=u32(o); va=o2v(o)
-              if v&1 and is_code(v&~1):
-                  t=v2o(v&~1)
-                  head=b[t:t+8] if t is not None else b''
-                  hx=' '.join('%02X'%x for x in head)
-                  kind='real'
-                  if head[:2]==b'\x70\x47': kind='STUB void'
-                  elif head[:4]==b'\x00\x20\x70\x47': kind='STUB ret0'
-                  elif head[:4]==b'\x01\x20\x70\x47': kind='STUB ret1'
-                  mark=' **<== our slot**' if va==SLOT else ''
-                  L.append('| `%s` | `%s` | `%s` | %s%s |'%(hex(va),hex(v),hx,kind,mark))
-              o+=4
+          shoff, shentsz, shnum, shstrndx = u32(0x20), u16(0x2E), u16(0x30), u16(0x32)
+          secs=[]
+          for i in range(shnum):
+              o=shoff+i*shentsz
+              secs.append(dict(nmoff=u32(o),type=u32(o+4),addr=u32(o+12),off=u32(o+16),
+                               size=u32(o+20),link=u32(o+24),entsize=u32(o+36)))
+          sh=secs[shstrndx]
+          for s in secs:
+              p=sh['off']+s['nmoff']; s['nm']=b[p:b.index(b'\0',p)].decode('ascii','replace')
 
-          refs=[]; raws=[]
+          R=['# libCore deep scan','','file size %d'%len(b),'',
+             '## 1. Termination / process imports','']
+          TERM=re.compile(r'^(exit|_exit|_Exit|abort|kill|raise|pthread_kill|quick_exit|__assert|__stack_chk_fail|tgkill)$')
+          imports=[]; dyn=None
+          for s in secs:
+              if s['type']!=11: continue
+              st=secs[s['link']]
+              for i in range(s['size']//16):
+                  o=s['off']+i*16
+                  nmoff=u32(o); shndx=u16(o+14)
+                  p=st['off']+nmoff
+                  nm=b[p:b.index(b'\0',p)].decode('ascii','replace')
+                  if shndx==0 and nm: imports.append(nm)
+          terms=sorted(set(n for n in imports if TERM.match(n)))
+          R += ['| symbol | GOT (JUMP_SLOT) |','|---|---|']
+          got={}
+          for s in secs:
+              if s['type']!=9: continue
+              symtab=secs[s['link']]; strtab=secs[symtab['link']]
+              for i in range(s['size']//8):
+                  o=s['off']+i*8
+                  roff=u32(o); rinfo=u32(o+4)
+                  if (rinfo&0xff)!=22: continue
+                  so=symtab['off']+(rinfo>>8)*16
+                  p=strtab['off']+u32(so)
+                  nm=b[p:b.index(b'\0',p)].decode('ascii','replace')
+                  got[nm]=roff
+          for n in terms: R.append('| `%s` | `%s` |'%(n, hex(got[n]) if n in got else '-'))
+          if not terms: R.append('| (none) | |')
+
+          strings={}
+          for m in re.finditer(rb'[\x20-\x7e]{3,}\x00', b):
+              s=m.group()[:-1].decode('ascii')
+              v=o2v(m.start())
+              if v is not None: strings.setdefault(s,[]).append(v)
+
+          R += ['','## 2. Java class strings referenced by native','']
+          cls=sorted(s for s in strings if re.match(r'^(com|java|javax|android|org)/[A-Za-z0-9/$_]+$', s))
+          for s in cls:
+              R.append('- `%s`  @ %s'%(s, ', '.join(hex(v) for v in strings[s][:4])))
+          if not cls: R.append('(none)')
+
+          R += ['','## 3. JNI signature strings + neighbouring method names','']
+          sigs=[s for s in strings if re.match(r'^\([A-Za-z0-9/;\[]*\)[A-Za-z0-9/;\[]+$', s)]
+          near={}
+          for sg in sigs:
+              for v in strings[sg]:
+                  for s2,vs in strings.items():
+                      if s2==sg or len(s2)<3 or len(s2)>40: continue
+                      if not re.match(r'^[A-Za-z_$][A-Za-z0-9_$]*$', s2): continue
+                      for v2 in vs:
+                          if abs(v2-v)<=48: near.setdefault(s2,set()).add(v2)
+          R += ['| probable method | VA | signature nearby |','|---|---|---|']
+          for s2 in sorted(near)[:120]:
+              R.append('| `%s` | %s | yes |'%(s2, ', '.join(hex(v) for v in sorted(near[s2])[:3])))
+
+          WATCH=re.compile(r'^(finish|exit|_exit|abort|kill|showInvalidPackage|showSplash|removeSplash|doSplashScreen|checkSplashScreen|md5Sum|getAppContext|System)$')
+          targets={}
+          for s,vs in strings.items():
+              if WATCH.match(s):
+                  for v in vs: targets[v]=s
+          for n in terms:
+              if n in got: targets[got[n]]='GOT:'+n
+
+          hits=[]
           for off,va,fsz,fl in EX:
               o=off; stop=off+fsz-4
+              pend={}
               while o<stop:
                   a=va+(o-off); h=u16(o)
                   if (h&0xF800)==0xA000:
                       t=((a+4)&~3)+(h&0xFF)*4
-                      if LO<=t<=HI: refs.append((a,'ADR -> %s'%hex(t)))
+                      if t in targets: hits.append((a,targets[t],'ADR'))
                   if (h&0xF800)==0x4800:
                       rd=(h>>8)&7
                       lit=((a+4)&~3)+(h&0xFF)*4
                       lo=v2o(lit)
                       if lo is not None and lo+4<=len(b):
-                          V=u32(lo)
-                          n=o+2
+                          V=u32(lo); n=o+2
                           if n<stop:
                               hn=u16(n)
                               same=((hn&0xFF87)==0x4478 and (hn&7)==rd) or ((hn&0xFF87)==0x44F8 and (8+(hn&7))==rd)
                               if same:
                                   res=(V+a+6)&0xFFFFFFFF
-                                  if LO<=res<=HI:
-                                      refs.append((a,'ldr+add -> %s'%hex(res)))
-                                  ro=v2o(res)
-                                  if ro is not None and ro+4<=len(b):
-                                      dv=u32(ro)
-                                      if LO<=dv<=HI:
-                                          refs.append((a,'ldr+add+ldr -> [%s]=%s'%(hex(res),hex(dv))))
-                          if LO<=V<=HI: refs.append((a,'literal value %s'%hex(V)))
+                                  if res in targets: hits.append((a,targets[res],'GOT ldr+add'))
+                  if (h&0xFBF0)==0xF240:
+                      rd=(u16(o+2)>>8)&0xF
+                      imm=((h>>4)&0xF)|((h&0x400)<<1)|((u16(o+2)>>12)&0x700)|((u16(o+2)&0xFF)<<0)
+                      lo16=((h&0xF)<<12)|((h>>4)&0x400)>>0
+                      v=((h&0x000F)<<12)|(((h>>10)&1)<<11)|(((u16(o+2)>>12)&7)<<8)|(u16(o+2)&0xFF)
+                      pend[rd]=(v,a)
+                  if (h&0xFBF0)==0xF2C0:
+                      rd=(u16(o+2)>>8)&0xF
+                      hi=((h&0x000F)<<12)|(((h>>10)&1)<<11)|(((u16(o+2)>>12)&7)<<8)|(u16(o+2)&0xFF)
+                      if rd in pend:
+                          lo16,a0=pend.pop(rd)
+                          full=(hi<<16)|lo16
+                          if full in targets: hits.append((a0,targets[full],'MOVW/MOVT'))
                   o+=2
-          for v in range(LO,HI,4):
-              pat=struct.pack('<I',v)
-              i=b.find(pat)
-              while i>=0:
-                  if not is_code(o2v(i) or 0): raws.append((i,o2v(i),hex(v)))
-                  i=b.find(pat,i+1)
 
-          L+=['','## Code referencing the table window (%d)'%len(refs),'']
-          if refs:
-              L+=['| VA | detail |','|---|---|']
-              seen=set()
-              for a,d in refs:
-                  if (a,d) in seen: continue
-                  seen.add((a,d))
-                  L.append('| `%s` | %s |'%(hex(a),d))
-          else: L.append('(none)')
-          L+=['','## Data pointers into the window (%d)'%len(raws),'']
-          if raws:
-              L+=['| file offset | VA | points to |','|---|---|---|']
-              for i,v,t in raws[:150]: L.append('| `%s` | `%s` | `%s` |'%(hex(i),hex(v or 0),t))
-          else: L.append('(none)')
+          def fstart(a):
+              o=v2o(a)
+              if o is None: return None
+              k=o
+              while k>o-0x800 and k>2:
+                  h=u16(k-2)
+                  if (h&0xFF00)==0xB500: return o2v(k-2)
+                  if h==0xE92D: return o2v(k-2)
+                  k-=2
+              return None
 
-          open('docs/table-report.md','w').write('\n'.join(L))
-          print('\n'.join(L[:120]))
+          R += ['','## 4. Cross-references to watched names (%d)'%len(hits),'',
+                '| code VA | probable function start | target | how |','|---|---|---|---|']
+          seen=set()
+          for a,t,how in hits:
+              if (a,t) in seen: continue
+              seen.add((a,t))
+              fs=fstart(a)
+              R.append('| `%s` | `%s` | `%s` | %s |'%(hex(a), hex(fs) if fs else '?', t, how))
+          if not hits: R.append('| (none) | | | |')
+
+          R += ['','## 5. AIRRuntimeCheck JNI module map (0x116000-0x117000)','']
+          mod=[]
+          for s,vs in strings.items():
+              for v in vs:
+                  if 0x116000<=v<0x117000 and re.match(r'^[A-Za-z_$][A-Za-z0-9_$]*$', s):
+                      mod.append((v,s))
+          for v,s in sorted(mod): R.append('- `%s` @ `%s`'%(s,hex(v)))
+
+          R += ['','## 6. Licence-module strings (0x1c4000-0x1c7000 refs)','']
+          lic=set()
+          for s,vs in strings.items():
+              if re.search(r'licen|LIC3|DevID|invalid|modified|signature|verify|digest|md5|sha1|sha256|hash', s, re.I):
+                  lic.add(s)
+          for s in sorted(lic)[:120]:
+              R.append('- `%s` @ %s'%(s, ', '.join(hex(v) for v in strings[s][:3])))
+          if not lic: R.append('(none)')
+
+          open('docs/deep-scan.md','w').write('\n'.join(R))
+          print('\n'.join(R[:200]))
+          print('... full report in docs/deep-scan.md')
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: table-report
-          path: docs/table-report.md
+          name: deep-scan
+          path: docs/deep-scan.md

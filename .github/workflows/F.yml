@@ -27,58 +27,53 @@ jobs:
               print(f"❌ Error: {path} not found.")
               exit(1)
 
-          with open(path, 'r+b') as f:
-              data = f.read()
-              
-              # الگوی اصلی: cmp r0, #1 (28 01) followed by bne (D1 xx)
-              # ما فقط 28 01 رو به 20 01 (movs r0, #1) تغییر می‌دیم.
-              # برای اطمینان، دنباله‌ی کامل‌تری رو سرچ می‌کنیم.
-              # در دیس‌اسمبلی دیدیم: cmp r0, #1 (28 01) و بعدش یه شرطی branch هست.
-              # بیا دقیقاً بایت‌های اطراف 0x48f424 رو هدف بگیریم.
-              
-              # الگوی جستجو: 28 01 (cmp r0, #1)
-              # ما این رو به 20 01 (movs r0, #1) تغییر می‌دیم.
-              
-              target = b'\x28\x01'
-              replacement = b'\x20\x01'
-              
-              # برای جلوگیری از پچ اشتباه، چک می‌کنیم که این الگو چند بار تکرار شده
-              # و ترجیحاً اون یکی رو که نزدیک به فراخوانی validator هست پیدا می‌کنیم.
-              # اما ساده‌ترین راه: جایگزینی اولین وقوع این الگو در محدوده‌ی منطقی.
-              # بهتره یه الگوی ۴ بایتی منحصر‌به‌فرد سرچ کنیم.
-              # بر اساس دیس‌اسمبلی: bl #0x48f4dc (که میشه یه چیزی مثل FF F7 xx FF) و بعدش 28 01
-              
-              # بیا کل فایل رو اسکن کنیم و هر جا 28 01 دیدیم که بعدش D1 (bne) اومده، پچ کنیم.
-              import re
-              # الگوی regex برای بایت‌ها: 28 01 و بلافاصله بعدش یه دستور که با D1 شروع میشه
-              pattern = re.compile(b'\x28\x01(\xd1[\x00-\xff])')
-              
-              matches = list(pattern.finditer(data))
-              if not matches:
-                  print("❌ Pattern '28 01 D1 xx' not found. Trying broader search...")
-                  # fallback: just find 28 01
-                  idx = data.find(b'\x28\x01')
-                  if idx != -1:
-                      print(f"⚠️ Found '28 01' at offset {hex(idx)}. Patching anyway.")
-                      data = data[:idx] + b'\x20\x01' + data[idx+2:]
-                  else:
-                      print("❌ Could not find target bytes. Aborting.")
-                      exit(1)
+          with open(path, 'rb') as f:
+              data = bytearray(f.read())
+          
+          # استراتژی: دنبال الگوی "cmp r0, #1" (28 01) بگردیم
+          # که بعدش یه branch شرطی (D1 xx) اومده باشه
+          # این الگو رو به "movs r0, #1" (20 01) تغییر می‌دیم
+          
+          target = b'\x28\x01'
+          replacement = b'\x20\x01'
+          
+          # اسکن کل فایل برای پیدا کردن همه‌ی وقوع‌ها
+          positions = []
+          idx = 0
+          while True:
+              idx = data.find(target, idx)
+              if idx == -1:
+                  break
+              # چک کن که بایت بعدی D1 هست (bne instruction)
+              if idx + 3 < len(data) and data[idx + 2] == 0xD1:
+                  positions.append(idx)
+              idx += 1
+          
+          if not positions:
+              print("❌ Pattern not found. Trying fallback...")
+              # Fallback: فقط 28 01 رو پیدا کن
+              idx = data.find(target)
+              if idx != -1:
+                  print(f"⚠️ Found '28 01' at offset {hex(idx)}. Patching anyway.")
+                  data[idx:idx+2] = replacement
               else:
-                  # معمولاً اولین مچ مربوط به همین چک لایسنس هست
-                  idx = matches[0].start()
-                  print(f"✅ Found target pattern at file offset: {hex(idx)}")
-                  print(f"   Original bytes: {data[idx:idx+4].hex().upper()}")
-                  
-                  # Replace 28 01 with 20 01, keep the D1 xx intact
-                  data = data[:idx] + b'\x20\x01' + data[idx+2:]
-                  print(f"   Patched bytes : {data[idx:idx+4].hex().upper()}")
+                  print("❌ Could not find target bytes. Aborting.")
+                  exit(1)
+          else:
+              # اولین مچ رو پچ کن (معمولاً همون چک لایسنس هست)
+              idx = positions[0]
+              print(f"✅ Found target pattern at file offset: {hex(idx)}")
+              print(f"   Original bytes: {data[idx:idx+4].hex().upper()}")
+              
+              # Replace 28 01 with 20 01
+              data[idx:idx+2] = replacement
+              print(f"   Patched bytes : {data[idx:idx+4].hex().upper()}")
 
-              # Save patched file
-              out_path = 'dist/libCore_patched.so'
-              with open(out_path, 'wb') as f_out:
-                  f_out.write(data)
-              print(f"\n🎉 SUCCESS! Patched file saved to: {out_path}")
+          # Save patched file
+          out_path = 'dist/libCore_patched.so'
+          with open(out_path, 'wb') as f_out:
+              f_out.write(data)
+          print(f"\n🎉 SUCCESS! Patched file saved to: {out_path}")
           PY
 
       - uses: actions/upload-artifact@v4

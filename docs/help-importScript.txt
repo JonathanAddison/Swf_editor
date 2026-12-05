@@ -1,0 +1,53 @@
+JPEXS Free Flash Decompiler v.26.6.0 nightly build 3746
+-------------------------------------------------------
+Bulk import scripts.
+Usage: <executable> [PRE-OPTIONS] -importScript \
+       <infile> <outfile> <scriptsfolder>
+
+Executable:
+       Linux: ffdec or ffdec.sh
+      Mac OS: ffdec.sh
+     Windows: ffdec-cli.exe or ffdec.bat
+        Java: java -jar ffdec.jar
+
+Description:
+    Import scripts to <infile> and saves the result to <outfile>.
+
+Pre-options:
+-config key=value[,key2=value2][,key3=value3...]
+    Set configuration values.
+    Use -listconfigs command to list the available configuration settings.
+    Values are boolean, you can use 0/1, true/false, on/off or yes/no.
+    If no other parameters passed, configuration is saved.
+    Otherwise it is used only once.
+    DO NOT PUT space between comma (,) and next value.
+
+-configFile <file>
+    Use configuration from a file <file>. TOML file format is expected.
+    When it has .bin extension, legacy storage is used.
+
+-onerror (abort|retry <N>|ignore)
+    Error handling mode.
+    "abort" stops the exporting
+    "retry" tries the exporting N times
+    "ignore" ignores the current file
+
+-charset <charsetName>
+    Set desired character set for reading/writing SWF files with
+    SWF version <= 5.
+
+-swfProfile <profileId>
+    Use an SWF profile when reading SWF files.
+    Use "standard" for standard SWF tag interpretation.
+    Use -listSwfProfiles to list available profile identifiers.
+
+-air 
+    Use AIR ("airglobal.swc") for AS3 compilation instead of "playerglobal.swc".
+
+
+Examples:
+Sorry, no example found for command importScript,
+Let us know in issue tracker when you need it.
+
+You can use special value "/dev/stdin" for input files to read data 
+from standard input (even on Windows)

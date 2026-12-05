@@ -1,4 +1,4 @@
-name: Final SO Patch (Caller Bypass)
+name: Final SO Patch (Triple Bypass)
 
 on:
   workflow_dispatch:
@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Apply Safe Caller Patch
+      - name: Apply Triple Bypass Patch
         env:
           SO_PATH: ${{ inputs.so_path }}
         run: |
@@ -30,53 +30,59 @@ jobs:
           with open(path, 'rb') as f:
               data = bytearray(f.read())
           
-          # استراتژی: دنبال الگوی "cmp r0, #1" (28 01) بگردیم
-          # که بعدش یه branch شرطی (D1 xx) اومده باشه
-          # این الگو رو به "movs r0, #1" (20 01) تغییر می‌دیم
+          patches = [
+              {
+                  'name': 'Flag bypass (ldrb -> movs r0, #0)',
+                  'offset': 0x48f41a,
+                  'expected': b'\xF8\x46\x00\x1D',
+                  'replacement': b'\x20\x00\xBF\x00',
+                  'size': 4
+              },
+              {
+                  'name': 'CBNZ bypass (cbnz -> nop)',
+                  'offset': 0x48f41c,
+                  'expected': b'\xB9\x0E',
+                  'replacement': b'\xBF\x00',
+                  'size': 2
+              },
+              {
+                  'name': 'Validator bypass (cmp r0, #1 -> movs r0, #1)',
+                  'offset': 0x48f424,
+                  'expected': b'\x28\x01',
+                  'replacement': b'\x20\x01',
+                  'size': 2
+              }
+          ]
           
-          target = b'\x28\x01'
-          replacement = b'\x20\x01'
-          
-          # اسکن کل فایل برای پیدا کردن همه‌ی وقوع‌ها
-          positions = []
-          idx = 0
-          while True:
-              idx = data.find(target, idx)
-              if idx == -1:
-                  break
-              # چک کن که بایت بعدی D1 هست (bne instruction)
-              if idx + 3 < len(data) and data[idx + 2] == 0xD1:
-                  positions.append(idx)
-              idx += 1
-          
-          if not positions:
-              print("❌ Pattern not found. Trying fallback...")
-              # Fallback: فقط 28 01 رو پیدا کن
-              idx = data.find(target)
-              if idx != -1:
-                  print(f"⚠️ Found '28 01' at offset {hex(idx)}. Patching anyway.")
-                  data[idx:idx+2] = replacement
-              else:
-                  print("❌ Could not find target bytes. Aborting.")
-                  exit(1)
-          else:
-              # اولین مچ رو پچ کن (معمولاً همون چک لایسنس هست)
-              idx = positions[0]
-              print(f"✅ Found target pattern at file offset: {hex(idx)}")
-              print(f"   Original bytes: {data[idx:idx+4].hex().upper()}")
+          success = 0
+          for i, p in enumerate(patches, 1):
+              print(f"\nPatch {i}: {p['name']}")
+              print(f"  Offset: {hex(p['offset'])}")
+              orig = data[p['offset']:p['offset']+p['size']]
+              print(f"  Original: {orig.hex().upper()}")
               
-              # Replace 28 01 with 20 01
-              data[idx:idx+2] = replacement
-              print(f"   Patched bytes : {data[idx:idx+4].hex().upper()}")
+              if orig == p['expected']:
+                  data[p['offset']:p['offset']+p['size']] = p['replacement']
+                  print(f"  ✅ Patched to: {p['replacement'].hex().upper()}")
+                  success += 1
+              else:
+                  print(f"  ❌ Expected {p['expected'].hex().upper()}, got {orig.hex().upper()}")
+                  print(f"  ⚠️ Skipping this patch")
+          
+          print(f"\n{'='*50}")
+          print(f"Applied {success}/{len(patches)} patches")
+          
+          if success == 0:
+              print("❌ No patches applied. Aborting.")
+              exit(1)
 
-          # Save patched file
           out_path = 'dist/libCore_patched.so'
           with open(out_path, 'wb') as f_out:
               f_out.write(data)
-          print(f"\n🎉 SUCCESS! Patched file saved to: {out_path}")
+          print(f"🎉 Patched file saved to: {out_path}")
           PY
 
       - uses: actions/upload-artifact@v4
         with:
-          name: libcore-final-patch
+          name: libcore-triple-patch
           path: dist/libCore_patched.so

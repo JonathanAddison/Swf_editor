@@ -1,4 +1,4 @@
-name: Deep scan libCore
+name: Hunt exit path
 
 on:
   workflow_dispatch:
@@ -8,23 +8,22 @@ on:
         default: 'libCore.so'
 
 jobs:
-  scan:
+  hunt:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Full analysis
+      - name: Trace KillProcess and finish
         env:
           SO: ${{ inputs.so }}
         run: |
           mkdir -p docs
           python3 - <<'PY'
           import os, re, struct
-          b = open(os.environ['SO'],'rb').read()
-          u16 = lambda o: struct.unpack_from('<H', b, o)[0]
-          u32 = lambda o: struct.unpack_from('<I', b, o)[0]
-
-          phoff, phentsz, phnum = u32(0x1C), u16(0x2A), u16(0x2C)
+          b=open(os.environ['SO'],'rb').read()
+          u16=lambda o: struct.unpack_from('<H',b,o)[0]
+          u32=lambda o: struct.unpack_from('<I',b,o)[0]
+          phoff,phentsz,phnum=u32(0x1C),u16(0x2A),u16(0x2C)
           segs=[]
           for i in range(phnum):
               o=phoff+i*phentsz
@@ -37,84 +36,22 @@ jobs:
                   if off<=o<off+fsz: return va+(o-off)
           EX=[s for s in segs if s[3]&1]
 
-          shoff, shentsz, shnum, shstrndx = u32(0x20), u16(0x2E), u16(0x30), u16(0x32)
-          secs=[]
-          for i in range(shnum):
-              o=shoff+i*shentsz
-              secs.append(dict(nmoff=u32(o),type=u32(o+4),addr=u32(o+12),off=u32(o+16),
-                               size=u32(o+20),link=u32(o+24),entsize=u32(o+36)))
-          sh=secs[shstrndx]
-          for s in secs:
-              p=sh['off']+s['nmoff']; s['nm']=b[p:b.index(b'\0',p)].decode('ascii','replace')
-
-          R=['# libCore deep scan','','file size %d'%len(b),'',
-             '## 1. Termination / process imports','']
-          TERM=re.compile(r'^(exit|_exit|_Exit|abort|kill|raise|pthread_kill|quick_exit|__assert|__stack_chk_fail|tgkill)$')
-          imports=[]; dyn=None
-          for s in secs:
-              if s['type']!=11: continue
-              st=secs[s['link']]
-              for i in range(s['size']//16):
-                  o=s['off']+i*16
-                  nmoff=u32(o); shndx=u16(o+14)
-                  p=st['off']+nmoff
-                  nm=b[p:b.index(b'\0',p)].decode('ascii','replace')
-                  if shndx==0 and nm: imports.append(nm)
-          terms=sorted(set(n for n in imports if TERM.match(n)))
-          R += ['| symbol | GOT (JUMP_SLOT) |','|---|---|']
-          got={}
-          for s in secs:
-              if s['type']!=9: continue
-              symtab=secs[s['link']]; strtab=secs[symtab['link']]
-              for i in range(s['size']//8):
-                  o=s['off']+i*8
-                  roff=u32(o); rinfo=u32(o+4)
-                  if (rinfo&0xff)!=22: continue
-                  so=symtab['off']+(rinfo>>8)*16
-                  p=strtab['off']+u32(so)
-                  nm=b[p:b.index(b'\0',p)].decode('ascii','replace')
-                  got[nm]=roff
-          for n in terms: R.append('| `%s` | `%s` |'%(n, hex(got[n]) if n in got else '-'))
-          if not terms: R.append('| (none) | |')
-
-          strings={}
+          WATCH={'KillProcess','finish','exit','_exit','abort','kill','raise',
+                 'showSplash','removeSplash','showInvalidPackage','System',
+                 'DevID','DevID=','APS_LICENSE','checkSplashScreen','md5Sum'}
+          targets={}
           for m in re.finditer(rb'[\x20-\x7e]{3,}\x00', b):
               s=m.group()[:-1].decode('ascii')
-              v=o2v(m.start())
-              if v is not None: strings.setdefault(s,[]).append(v)
-
-          R += ['','## 2. Java class strings referenced by native','']
-          cls=sorted(s for s in strings if re.match(r'^(com|java|javax|android|org)/[A-Za-z0-9/$_]+$', s))
-          for s in cls:
-              R.append('- `%s`  @ %s'%(s, ', '.join(hex(v) for v in strings[s][:4])))
-          if not cls: R.append('(none)')
-
-          R += ['','## 3. JNI signature strings + neighbouring method names','']
-          sigs=[s for s in strings if re.match(r'^\([A-Za-z0-9/;\[]*\)[A-Za-z0-9/;\[]+$', s)]
-          near={}
-          for sg in sigs:
-              for v in strings[sg]:
-                  for s2,vs in strings.items():
-                      if s2==sg or len(s2)<3 or len(s2)>40: continue
-                      if not re.match(r'^[A-Za-z_$][A-Za-z0-9_$]*$', s2): continue
-                      for v2 in vs:
-                          if abs(v2-v)<=48: near.setdefault(s2,set()).add(v2)
-          R += ['| probable method | VA | signature nearby |','|---|---|---|']
-          for s2 in sorted(near)[:120]:
-              R.append('| `%s` | %s | yes |'%(s2, ', '.join(hex(v) for v in sorted(near[s2])[:3])))
-
-          WATCH=re.compile(r'^(finish|exit|_exit|abort|kill|showInvalidPackage|showSplash|removeSplash|doSplashScreen|checkSplashScreen|md5Sum|getAppContext|System)$')
-          targets={}
-          for s,vs in strings.items():
-              if WATCH.match(s):
-                  for v in vs: targets[v]=s
-          for n in terms:
-              if n in got: targets[got[n]]='GOT:'+n
+              if s in WATCH:
+                  v=o2v(m.start())
+                  if v is not None: targets[v]=s
+          GOT={'__stack_chk_fail':0xeaae90,'_exit':0xeab43c,'abort':0xeab248,
+               'exit':0xeab324,'kill':0xeab4ac,'raise':0xeab544}
+          for n,v in GOT.items(): targets[v]='GOT:'+n
 
           hits=[]
           for off,va,fsz,fl in EX:
-              o=off; stop=off+fsz-4
-              pend={}
+              o=off; stop=off+fsz-4; pend={}
               while o<stop:
                   a=va+(o-off); h=u16(o)
                   if (h&0xF800)==0xA000:
@@ -131,19 +68,16 @@ jobs:
                               same=((hn&0xFF87)==0x4478 and (hn&7)==rd) or ((hn&0xFF87)==0x44F8 and (8+(hn&7))==rd)
                               if same:
                                   res=(V+a+6)&0xFFFFFFFF
-                                  if res in targets: hits.append((a,targets[res],'GOT ldr+add'))
+                                  if res in targets: hits.append((a,targets[res],'GOT'))
                   if (h&0xFBF0)==0xF240:
-                      rd=(u16(o+2)>>8)&0xF
-                      imm=((h>>4)&0xF)|((h&0x400)<<1)|((u16(o+2)>>12)&0x700)|((u16(o+2)&0xFF)<<0)
-                      lo16=((h&0xF)<<12)|((h>>4)&0x400)>>0
-                      v=((h&0x000F)<<12)|(((h>>10)&1)<<11)|(((u16(o+2)>>12)&7)<<8)|(u16(o+2)&0xFF)
+                      h2=u16(o+2); rd=(h2>>8)&0xF
+                      v=((h&0xF)<<12)|(((h>>10)&1)<<11)|(((h2>>12)&7)<<8)|(h2&0xFF)
                       pend[rd]=(v,a)
                   if (h&0xFBF0)==0xF2C0:
-                      rd=(u16(o+2)>>8)&0xF
-                      hi=((h&0x000F)<<12)|(((h>>10)&1)<<11)|(((u16(o+2)>>12)&7)<<8)|(u16(o+2)&0xFF)
+                      h2=u16(o+2); rd=(h2>>8)&0xF
+                      hi=((h&0xF)<<12)|(((h>>10)&1)<<11)|(((h2>>12)&7)<<8)|(h2&0xFF)
                       if rd in pend:
-                          lo16,a0=pend.pop(rd)
-                          full=(hi<<16)|lo16
+                          lo16,a0=pend.pop(rd); full=(hi<<16)|lo16
                           if full in targets: hits.append((a0,targets[full],'MOVW/MOVT'))
                   o+=2
 
@@ -151,46 +85,71 @@ jobs:
               o=v2o(a)
               if o is None: return None
               k=o
-              while k>o-0x800 and k>2:
+              while k>o-0x900 and k>2:
                   h=u16(k-2)
                   if (h&0xFF00)==0xB500: return o2v(k-2)
                   if h==0xE92D: return o2v(k-2)
                   k-=2
               return None
 
-          R += ['','## 4. Cross-references to watched names (%d)'%len(hits),'',
-                '| code VA | probable function start | target | how |','|---|---|---|---|']
+          funcs={}
+          for a,t,how in hits:
+              fs=fstart(a)
+              if fs: funcs.setdefault(fs,set()).add(t)
+
+          R=['# Exit-path hunt','','## Wrapper functions','']
+          R+=['| function | reaches | patch bytes at entry |','|---|---|---|']
+          for fs in sorted(funcs):
+              o=v2o(fs)
+              head=' '.join('%02X'%x for x in b[o:o+4])
+              R.append('| `%s` | %s | `%s` -> `70 47` |'%(hex(fs), ', '.join(sorted(funcs[fs])), head))
+          if not funcs: R.append('| (none) | | |')
+
+          callers={}
+          for off,va,fsz,fl in EX:
+              o=off; stop=off+fsz-4
+              while o<stop:
+                  h1=u16(o); h2=u16(o+2); a=va+(o-off)
+                  if (h1&0xF800)==0xF000 and (h2&0xC000)==0xC000:
+                      S=(h1>>10)&1; J1=(h2>>13)&1; J2=(h2>>11)&1
+                      I1=(~(J1^S))&1; I2=(~(J2^S))&1
+                      imm=(S<<24)|(I1<<23)|(I2<<22)|((h1&0x3FF)<<12)|((h2&0x7FF)<<1)
+                      if S: imm-=(1<<25)
+                      tgt=(a+4+imm)&0xFFFFFFFF
+                      if tgt in funcs:
+                          callers.setdefault(tgt,[]).append(a)
+                  o+=2
+          R+=['','## BL callers of those wrappers','']
+          R+=['| wrapper | caller VA | caller function |','|---|---|---|']
+          any_c=False
+          for tgt,lst in callers.items():
+              for a in lst[:40]:
+                  any_c=True
+                  fs=fstart(a)
+                  R.append('| `%s` | `%s` | `%s` |'%(hex(tgt),hex(a),hex(fs) if fs else '?'))
+          if not any_c: R.append('| (none — indirect via vtable) | | |')
+
+          R+=['','## Raw vtable pointers to those wrappers','']
+          R+=['| file offset | VA | points to |','|---|---|---|']
+          any_p=False
+          for fs in funcs:
+              pat=struct.pack('<I',fs|1); i=b.find(pat)
+              while i>=0:
+                  any_p=True
+                  R.append('| `%s` | `%s` | `%s` |'%(hex(i),hex(o2v(i) or 0),hex(fs)))
+                  i=b.find(pat,i+1)
+          if not any_p: R.append('| (none) | | |')
+
+          R+=['','## All raw refs (%d)'%len(hits),'','| code VA | target | how |','|---|---|---|']
           seen=set()
           for a,t,how in hits:
               if (a,t) in seen: continue
-              seen.add((a,t))
-              fs=fstart(a)
-              R.append('| `%s` | `%s` | `%s` | %s |'%(hex(a), hex(fs) if fs else '?', t, how))
-          if not hits: R.append('| (none) | | | |')
-
-          R += ['','## 5. AIRRuntimeCheck JNI module map (0x116000-0x117000)','']
-          mod=[]
-          for s,vs in strings.items():
-              for v in vs:
-                  if 0x116000<=v<0x117000 and re.match(r'^[A-Za-z_$][A-Za-z0-9_$]*$', s):
-                      mod.append((v,s))
-          for v,s in sorted(mod): R.append('- `%s` @ `%s`'%(s,hex(v)))
-
-          R += ['','## 6. Licence-module strings (0x1c4000-0x1c7000 refs)','']
-          lic=set()
-          for s,vs in strings.items():
-              if re.search(r'licen|LIC3|DevID|invalid|modified|signature|verify|digest|md5|sha1|sha256|hash', s, re.I):
-                  lic.add(s)
-          for s in sorted(lic)[:120]:
-              R.append('- `%s` @ %s'%(s, ', '.join(hex(v) for v in strings[s][:3])))
-          if not lic: R.append('(none)')
-
-          open('docs/deep-scan.md','w').write('\n'.join(R))
-          print('\n'.join(R[:200]))
-          print('... full report in docs/deep-scan.md')
+              seen.add((a,t)); R.append('| `%s` | `%s` | %s |'%(hex(a),t,how))
+          open('docs/exit-hunt.md','w').write('\n'.join(R))
+          print('\n'.join(R))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: deep-scan
-          path: docs/deep-scan.md
+          name: exit-hunt
+          path: docs/exit-hunt.md

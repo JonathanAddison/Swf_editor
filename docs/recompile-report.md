@@ -1,16 +1,27 @@
 # Recompile report
 
 FFDec: `nightly3746`
-
 Source: `./themessenger.swf` (2509288 bytes)
+Export base: `decompiled/scripts`
+Edited files: 1
 
-Detected usage:
+## SUCCESS
+
+Working command:
 ```
-Usage: <executable> [PRE-OPTIONS] -importScript \
+java -jar ffdec.jar -air -onerror abort -importScript work_import/in.swf work_import/out.swf work_import/stage0
 ```
 
+Layout: **staged layout 0** | folder: `work_import/stage0` | -air: **True** | -onerror: abort
 
-## FAILED on `decompiled/scripts/scripts/de/sponsorads/thesign/model/InAppModel.as`
+| | bytes |
+|---|---:|
+| source | 2509288 |
+| modified | 2511758 |
+| delta | +2470 |
 
-None of the syntaxes produced a changed, valid SWF.
-See `docs/help-importScript.txt` for the real syntax.
+Parse check `-dumpAS3`: rc=0, 564 lines
+
+Re-exported 1 edited class(es) into `docs/reexported/` for comparison.
+
+Output: `dist/themessenger-mod.swf`

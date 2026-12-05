@@ -1,4 +1,4 @@
-name: SWF tag diff and transplant
+name: Hunt validator
 
 on:
   workflow_dispatch:
@@ -6,138 +6,229 @@ on:
       orig:
         required: true
         default: 'themessenger.swf'
-      mod:
+      so:
         required: true
-        default: 'dist/themessenger-mod.swf'
-      transplant:
-        description: 'also build surgical ABC-only swap'
-        required: true
-        default: 'true'
+        default: 'libCore.so'
 
 jobs:
-  diff:
+  hunt:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Compare tags
+
+      - name: Metadata dump and stored-digest hunt
         env:
           ORIG: ${{ inputs.orig }}
-          MOD: ${{ inputs.mod }}
-          DO_SWAP: ${{ inputs.transplant }}
         run: |
-          mkdir -p docs dist
+          mkdir -p docs
           python3 - <<'PY'
-          import os, zlib, struct, hashlib, lzma
-
-          def load(p):
-              raw=open(p,'rb').read()
-              sig=raw[:3]; ver=raw[3]
-              flen=struct.unpack_from('<I',raw,4)[0]
-              if sig==b'FWS': body=raw[8:]
-              elif sig==b'CWS': body=zlib.decompress(raw[8:])
-              elif sig==b'ZWS':
-                  hdr=raw[12:17]+struct.pack('<Q',flen-8)
-                  body=lzma.decompress(hdr+raw[17:],format=lzma.FORMAT_ALONE)
-              else: raise SystemExit('bad sig '+repr(sig))
-              nb=body[0]>>3
-              rl=(5+4*nb+7)//8
-              rect=body[:rl]; fps=body[rl:rl+2]; fc=body[rl+2:rl+4]
-              p=rl+4; tags=[]
-              while p+2<=len(body):
-                  h=struct.unpack_from('<H',body,p)[0]; p+=2
-                  code=h>>6; ln=h&0x3F
-                  if ln==0x3F:
-                      ln=struct.unpack_from('<I',body,p)[0]; p+=4
-                  tags.append((code,body[p:p+ln])); p+=ln
-              return dict(sig=sig,ver=ver,rect=rect,fps=fps,fc=fc,tags=tags,body=body)
-
-          def build(d):
-              body=bytearray(d['rect']+d['fps']+d['fc'])
-              for code,data in d['tags']:
-                  if len(data)>=0x3F:
-                      body+=struct.pack('<H',(code<<6)|0x3F)+struct.pack('<I',len(data))
-                  else:
-                      body+=struct.pack('<H',(code<<6)|len(data))
-                  body+=data
-              body=bytes(body)
-              total=8+len(body)
-              head=d['sig']+bytes([d['ver']])+struct.pack('<I',total)
-              if d['sig']==b'FWS': return head+body
-              if d['sig']==b'CWS': return head+zlib.compress(body,9)
-              out=lzma.compress(body,format=lzma.FORMAT_ALONE)
-              props=out[:5]; stream=out[13:]
-              return head+struct.pack('<I',len(stream))+props+stream
-
-          A=load(os.environ['ORIG']); B=load(os.environ['MOD'])
-          NAMES={0:'End',1:'ShowFrame',9:'SetBackgroundColor',24:'Protect',
-                 57:'EnableDebugger',58:'EnableDebugger',64:'EnableDebugger2',
-                 65:'ScriptLimits',69:'FileAttributes',72:'DoABC',76:'SymbolClass',
-                 77:'Metadata',82:'DoABC2',86:'DefineSceneAndFrameLabelData',
-                 87:'DefineBinaryData',93:'EnableTelemetry'}
-          L=['# SWF tag diff','',
-             '| | orig | mod |','|---|---|---|',
-             '| signature | %s | %s |'%(A['sig'].decode(),B['sig'].decode()),
-             '| version | %d | %d |'%(A['ver'],B['ver']),
-             '| body bytes | %d | %d |'%(len(A['body']),len(B['body'])),
-             '| tag count | %d | %d |'%(len(A['tags']),len(B['tags'])),'',
-             '## Tag sequence','',
-             '| # | code | name | orig size | mod size | same sha1 |',
-             '|---|---|---|---|---|---|']
-          n=max(len(A['tags']),len(B['tags']))
-          for i in range(n):
-              a=A['tags'][i] if i<len(A['tags']) else None
-              b=B['tags'][i] if i<len(B['tags']) else None
-              code=(a or b)[0]
-              sa=hashlib.sha1(a[1]).hexdigest()[:10] if a else '-'
-              sb=hashlib.sha1(b[1]).hexdigest()[:10] if b else '-'
-              L.append('| %d | %d | %s | %s | %s | %s |'%(
-                  i,code,NAMES.get(code,'?'),
-                  len(a[1]) if a else 'MISSING',
-                  len(b[1]) if b else 'MISSING',
-                  'yes' if (a and b and sa==sb) else '**NO**'))
-          ca={}; cb={}
-          for c,d in A['tags']: ca[c]=ca.get(c,0)+1
-          for c,d in B['tags']: cb[c]=cb.get(c,0)+1
-          L+=['','## Tag count per code','',
-              '| code | name | orig | mod |','|---|---|---|---|']
-          for c in sorted(set(ca)|set(cb)):
-              if ca.get(c,0)!=cb.get(c,0):
-                  L.append('| %d | %s | %d | %d |'%(c,NAMES.get(c,'?'),ca.get(c,0),cb.get(c,0)))
-          L+=['','## Non-ABC tags that changed','',]
-          bad=[]
-          for i in range(min(len(A['tags']),len(B['tags']))):
-              a=A['tags'][i]; b=B['tags'][i]
-              if a[0] in (72,82): continue
-              if a[0]!=b[0] or a[1]!=b[1]:
-                  bad.append((i,a[0],NAMES.get(a[0],'?'),len(a[1]),len(b[1])))
-          if bad:
-              L+=['| # | code | name | orig | mod |','|---|---|---|---|---|']
-              for r in bad: L.append('| %d | %d | %s | %d | %d |'%r)
+          import os, zlib, lzma, struct, hashlib, re
+          raw=open(os.environ['ORIG'],'rb').read()
+          sig=raw[:3]; flen=struct.unpack_from('<I',raw,4)[0]
+          if sig==b'FWS': body=raw[8:]
+          elif sig==b'CWS': body=zlib.decompress(raw[8:])
           else:
-              L.append('(none — only ABC differs)')
-          open('docs/tag-diff.md','w').write('\n'.join(L))
-          print('\n'.join(L))
+              body=lzma.decompress(raw[12:17]+struct.pack('<Q',flen-8)+raw[17:],format=lzma.FORMAT_ALONE)
+          nb=body[0]>>3; p=(5+4*nb+7)//8+4
+          tags=[]
+          while p+2<=len(body):
+              h=struct.unpack_from('<H',body,p)[0]; p+=2
+              c=h>>6; ln=h&0x3F
+              if ln==0x3F: ln=struct.unpack_from('<I',body,p)[0]; p+=4
+              tags.append((c,body[p:p+ln])); p+=ln
 
-          if os.environ['DO_SWAP']=='true':
-              ia=[i for i,(c,_) in enumerate(A['tags']) if c in (72,82)]
-              ib=[i for i,(c,_) in enumerate(B['tags']) if c in (72,82)]
-              print('ABC tags orig=%s mod=%s'%(ia,ib))
-              if len(ia)==len(ib) and ia:
-                  C=dict(A); C['tags']=list(A['tags'])
-                  for k,i in enumerate(ia):
-                      C['tags'][i]=(A['tags'][i][0], B['tags'][ib[k]][1])
-                  out=build(C)
-                  p='dist/'+os.path.basename(os.environ['ORIG']).replace('.swf','-abcswap.swf')
-                  open(p,'wb').write(out)
-                  print('wrote',p,len(out),'bytes')
-                  open('docs/tag-diff.md','a').write('\n\n## Surgical swap\n\nOutput: `%s` (%d bytes)\nOnly ABC payload replaced; all other tags byte-identical to original.\n'%(p,len(out)))
-              else:
-                  print('ABC tag count mismatch - swap skipped')
+          L=['# Stored-digest hunt','','## Metadata tag (77) — full text','']
+          for c,d in tags:
+              if c==77:
+                  L+=['```xml', d.decode('utf-8','replace'), '```','']
+          L+=['## Small control tags (hex)','']
+          for c,d in tags:
+              if c in (69,64,65,24,93):
+                  L.append('- code %d: `%s`'%(c, d.hex()))
+
+          abc_tag=next((d for c,d in tags if c in (72,82)), None)
+          cands={}
+          if abc_tag:
+              z=abc_tag.find(b'\0',4)
+              abc=abc_tag[z+1:] if z>0 else abc_tag[4:]
+              cands['abc_payload']=abc_tag
+              cands['abc_proper']=abc
+          cands['swf_body']=body
+          cands['swf_file']=raw
+          T={}
+          for k,v in cands.items():
+              for h in ('md5','sha1','sha256'):
+                  T[k+'_'+h]=hashlib.new(h,v).digest()
+              cr=zlib.crc32(v)&0xffffffff
+              T[k+'_crc32le']=struct.pack('<I',cr)
+              T[k+'_crc32be']=struct.pack('>I',cr)
+              T[k+'_len_le']=struct.pack('<I',len(v))
+
+          needles=[]
+          for k,d in T.items():
+              needles.append((k+' raw',d))
+              needles.append((k+' hex',d.hex().encode()))
+              needles.append((k+' HEX',d.hex().upper().encode()))
+
+          scanned=[]; hits=[]
+          for dp,dns,fns in os.walk('.'):
+              dns[:]=[x for x in dns if x not in ('.git','docs','dist','node_modules')]
+              for fn in fns:
+                  fp=os.path.join(dp,fn)
+                  try: sz=os.path.getsize(fp)
+                  except Exception: continue
+                  if sz>40_000_000: continue
+                  low=fn.lower()
+                  keep=(low.endswith(('.txt','.xml','.json','.dat','.bin','.sig','.properties'))
+                        or 'license' in low or 'meta-inf' in fp.lower() or low.endswith('.swf'))
+                  if not keep: continue
+                  try: data=open(fp,'rb').read()
+                  except Exception: continue
+                  scanned.append((fp,sz))
+                  for lbl,n in needles:
+                      i=data.find(n)
+                      while i>=0:
+                          hits.append((fp,hex(i),lbl)); i=data.find(n,i+1)
+
+          L+=['','## Files scanned (%d)'%len(scanned),'']
+          for fp,sz in scanned[:60]: L.append('- `%s` (%d)'%(fp,sz))
+          L+=['','## Digest matches (%d)'%len(hits),'']
+          if hits:
+              L+=['| file | offset | what |','|---|---|---|']
+              for fp,o,l in hits[:120]: L.append('| `%s` | `%s` | %s |'%(fp,o,l))
+              L+=['','**A match means the expected hash is stored — update it instead of patching.**']
+          else:
+              L+=['(none found in repo files)','',
+                  'Means the expected value lives inside the signed LIC3 blob or inside libCore.so.']
+          L+=['','## ABC digests (for reference)','']
+          for k,d in T.items():
+              if k.startswith('abc'): L.append('- `%s` = `%s`'%(k,d.hex()))
+          open('docs/validator-hunt.md','w').write('\n'.join(L))
+          print('\n'.join(L))
           PY
+
+      - name: Native licence validator xrefs
+        env:
+          SO: ${{ inputs.so }}
+        run: |
+          python3 - <<'PY'
+          import os, re, struct
+          b=open(os.environ['SO'],'rb').read()
+          u16=lambda o: struct.unpack_from('<H',b,o)[0]
+          u32=lambda o: struct.unpack_from('<I',b,o)[0]
+          phoff,phentsz,phnum=u32(0x1C),u16(0x2A),u16(0x2C)
+          segs=[]
+          for i in range(phnum):
+              o=phoff+i*phentsz
+              if u32(o)==1: segs.append((u32(o+4),u32(o+8),u32(o+16),u32(o+24)))
+          def v2o(v):
+              for off,va,fsz,fl in segs:
+                  if va<=v<va+fsz: return off+(v-va)
+          def o2v(o):
+              for off,va,fsz,fl in segs:
+                  if off<=o<off+fsz: return va+(o-off)
+          EX=[s for s in segs if s[3]&1]
+
+          PAT=re.compile(r'DevID|APS_LICENSE|LIC3|license\.txt|application\.xml|META-INF/AIR|signature verif|signature validation|^License$|^License=$')
+          targets={}
+          for m in re.finditer(rb'[\x20-\x7e]{3,}\x00', b):
+              s=m.group()[:-1].decode('ascii')
+              if PAT.search(s):
+                  v=o2v(m.start())
+                  if v is not None: targets[v]=s
+
+          hits=[]
+          for off,va,fsz,fl in EX:
+              o=off; stop=off+fsz-4; pend={}
+              while o<stop:
+                  a=va+(o-off); h=u16(o)
+                  if (h&0xF800)==0xA000:
+                      t=((a+4)&~3)+(h&0xFF)*4
+                      if t in targets: hits.append((a,targets[t],'ADR'))
+                  if (h&0xFBF0)==0xF240:
+                      h2=u16(o+2); rd=(h2>>8)&0xF
+                      v=((h&0xF)<<12)|(((h>>10)&1)<<11)|(((h2>>12)&7)<<8)|(h2&0xFF)
+                      pend[rd]=(v,a)
+                  if (h&0xFBF0)==0xF2C0:
+                      h2=u16(o+2); rd=(h2>>8)&0xF
+                      hi=((h&0xF)<<12)|(((h>>10)&1)<<11)|(((h2>>12)&7)<<8)|(h2&0xFF)
+                      if rd in pend:
+                          lo,a0=pend.pop(rd); full=(hi<<16)|lo
+                          if full in targets: hits.append((a0,targets[full],'MOVW/MOVT'))
+                  o+=2
+
+          def fstart(a):
+              o=v2o(a)
+              if o is None: return None
+              k=o
+              while k>o-0x1200 and k>2:
+                  h=u16(k-2)
+                  if (h&0xFF00)==0xB500: return o2v(k-2)
+                  if h==0xE92D: return o2v(k-2)
+                  k-=2
+              return None
+
+          funcs={}
+          for a,t,how in hits:
+              fs=fstart(a)
+              if fs: funcs.setdefault(fs,set()).add(t)
+
+          R=['','---','','# Native validator hunt','',
+             '## Candidate functions (%d)'%len(funcs),'',
+             '| function | strings it uses | first 64 bytes |','|---|---|---|']
+          for fs in sorted(funcs):
+              o=v2o(fs)
+              hx=' '.join('%02X'%x for x in b[o:o+64])
+              R.append('| `%s` | %s | `%s` |'%(hex(fs), ' / '.join(sorted(funcs[fs]))[:90], hx))
+          if not funcs: R.append('| (none) | | |')
+
+          callers={}
+          for off,va,fsz,fl in EX:
+              o=off; stop=off+fsz-4
+              while o<stop:
+                  h1=u16(o); h2=u16(o+2); a=va+(o-off)
+                  if (h1&0xF800)==0xF000 and (h2&0xC000)==0xC000:
+                      S=(h1>>10)&1; J1=(h2>>13)&1; J2=(h2>>11)&1
+                      I1=(~(J1^S))&1; I2=(~(J2^S))&1
+                      imm=(S<<24)|(I1<<23)|(I2<<22)|((h1&0x3FF)<<12)|((h2&0x7FF)<<1)
+                      if S: imm-=(1<<25)
+                      tgt=(a+4+imm)&0xFFFFFFFF
+                      if tgt in funcs: callers.setdefault(tgt,[]).append(a)
+                  o+=2
+          R+=['','## BL callers','']
+          if callers:
+              R+=['| validator | caller VA | caller func |','|---|---|---|']
+              for t,l in callers.items():
+                  for a in l[:30]:
+                      fs=fstart(a)
+                      R.append('| `%s` | `%s` | `%s` |'%(hex(t),hex(a),hex(fs) if fs else '?'))
+          else: R.append('(none — indirect)')
+
+          R+=['','## Vtable pointers to candidates','']
+          any_p=False
+          for fs in funcs:
+              pat=struct.pack('<I',fs|1); i=b.find(pat)
+              while i>=0:
+                  any_p=True
+                  R.append('- file `%s` VA `%s` -> `%s`'%(hex(i),hex(o2v(i) or 0),hex(fs)))
+                  i=b.find(pat,i+1)
+          if not any_p: R.append('(none)')
+
+          R+=['','## All string xrefs (%d)'%len(hits),'',
+              '| code VA | function | string | how |','|---|---|---|---|']
+          seen=set()
+          for a,t,how in hits:
+              if (a,t) in seen: continue
+              seen.add((a,t))
+              fs=fstart(a)
+              R.append('| `%s` | `%s` | `%s` | %s |'%(hex(a),hex(fs) if fs else '?',t[:60],how))
+          open('docs/validator-hunt.md','a').write('\n'.join(R))
+          print('\n'.join(R))
+          PY
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: tag-diff
-          path: |
-            docs/tag-diff.md
-            dist/*-abcswap.swf
+          name: validator-hunt
+          path: docs/validator-hunt.md

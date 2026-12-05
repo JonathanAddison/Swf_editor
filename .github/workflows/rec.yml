@@ -1,0 +1,274 @@
+name: Recompile SWF
+
+on:
+  workflow_dispatch:
+    inputs:
+      scripts:
+        description: 'Edited .as files (space separated). Empty = auto-detect from git'
+        required: false
+        default: ''
+      swf:
+        description: 'Source SWF path in repo. Empty = auto-detect'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  recompile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Locate source SWF and edited scripts
+        env:
+          IN_SCRIPTS: ${{ inputs.scripts }}
+          IN_SWF: ${{ inputs.swf }}
+        run: |
+          set -euo pipefail
+
+          SWF="$IN_SWF"
+          if [ -z "$SWF" ]; then
+            SWF=$(find . -maxdepth 1 -type f -iname '*.swf' | head -1 || true)
+          fi
+          if [ -z "$SWF" ] || [ ! -f "$SWF" ]; then
+            echo "::error::source SWF not found"; ls -la; exit 1
+          fi
+          echo "SWF_PATH=$SWF" >> "$GITHUB_ENV"
+          echo "SWF_NAME=$(basename "$SWF" .swf)" >> "$GITHUB_ENV"
+          echo "source: $SWF"
+
+          EDITED="$IN_SCRIPTS"
+          if [ -z "$EDITED" ]; then
+            BASE=$(git log --format=%H --grep='decompile:' -1 || true)
+            if [ -n "$BASE" ]; then
+              EDITED=$(git diff --name-only "$BASE" HEAD -- '*.as' | tr '\n' ' ')
+              echo "diff base = $BASE (decompile commit)"
+            fi
+          fi
+          if [ -z "$EDITED" ]; then
+            EDITED=$(git diff --name-only HEAD~1 HEAD -- '*.as' 2>/dev/null | tr '\n' ' ' || true)
+          fi
+          if [ -z "$EDITED" ]; then
+            echo "::error::no edited .as detected. Re-run with the 'scripts' input, e.g: decompiled/scripts/de/sponsorads/thesign/model/InAppModel.as"
+            exit 1
+          fi
+          for f in $EDITED; do
+            if [ ! -f "$f" ]; then echo "::error::missing file: $f"; exit 1; fi
+          done
+          echo "EDITED=$EDITED" >> "$GITHUB_ENV"
+          echo "edited files:"
+          for f in $EDITED; do echo "  $f"; done
+
+      - name: Download FFDec (same version as decompile if recorded)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ffdec
+          curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/jindrapetrik/jpexs-decompiler/releases?per_page=40" -o /tmp/rels.json
+          if [ "$(jq -r 'type' /tmp/rels.json)" != "array" ]; then head -c 400 /tmp/rels.json; exit 1; fi
+
+          WANT=$(grep -oP 'Produced by FFDec `\K[^`]+' decompiled/README.md 2>/dev/null | head -1 || true)
+          echo "recorded tag: ${WANT:-none}"
+          URL=""
+          if [ -n "$WANT" ]; then
+            URL=$(jq -r --arg t "$WANT" '[.[] | select(.tag_name==$t) | .assets[]? | select(.name|test("^ffdec.*\\.zip$")) | .browser_download_url][0] // empty' /tmp/rels.json)
+          fi
+          if [ -z "$URL" ]; then
+            URL=$(jq -r '[.[] | .assets[]? | select(.name|test("^ffdec.*\\.zip$")) | .browser_download_url][0] // empty' /tmp/rels.json)
+            WANT=$(jq -r '[.[] | select(.assets[]?.name|test("^ffdec.*\\.zip$"))][0].tag_name' /tmp/rels.json)
+          fi
+          echo "FFDEC_TAG=$WANT" >> "$GITHUB_ENV"
+          echo "using: $WANT"
+          curl -fsSL --retry 3 "$URL" -o /tmp/ffdec.zip
+          unzip -o -q /tmp/ffdec.zip -d /tmp/ffdec
+          JAR=$(find /tmp/ffdec -maxdepth 3 -name 'ffdec.jar' | head -1 || true)
+          [ -z "$JAR" ] && JAR=$(find /tmp/ffdec -maxdepth 3 -name '*.jar' | head -1)
+          echo "FFDEC_JAR=$JAR" >> "$GITHUB_ENV"
+          echo "jar: $JAR"
+
+      - name: Ask FFDec for exact -importScript syntax
+        run: |
+          set -uo pipefail
+          mkdir -p docs
+          J="java -Djava.awt.headless=true -Xmx2g -jar $FFDEC_JAR"
+          $J -help -importScript > docs/help-importScript.txt 2>&1 || true
+          $J -help -replace      > docs/help-replace.txt      2>&1 || true
+          $J -listconfigs        > docs/listconfigs.txt       2>&1 || true
+          echo "===== -importScript usage ====="
+          sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' docs/help-importScript.txt | head -40
+          echo "==============================="
+
+      - name: Import edited scripts and verify
+        run: |
+          python3 - <<'PY'
+          import os, re, glob, shutil, subprocess
+
+          JAR   = os.environ['FFDEC_JAR']
+          SRC   = os.environ['SWF_PATH']
+          NAME  = os.environ['SWF_NAME']
+          FILES = [x for x in os.environ.get('EDITED','').split() if x.strip()]
+          WORK  = 'work_recompile'
+          DIST  = 'dist'
+          os.makedirs(WORK, exist_ok=True)
+          os.makedirs(DIST, exist_ok=True)
+          os.makedirs('docs', exist_ok=True)
+
+          ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]|\[[0-9;]*m')
+          def clean(s): return ANSI.sub('', s)
+
+          def run(args, timeout=2400):
+              cmd = ['java','-Djava.awt.headless=true','-Xmx4g','-jar',JAR] + args
+              try:
+                  p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+                  return p.returncode, clean((p.stdout or '') + (p.stderr or ''))
+              except subprocess.TimeoutExpired:
+                  return -9, 'TIMEOUT'
+
+          orig = open(SRC,'rb').read()
+          report = ['# Recompile report', '',
+                    'FFDec: `%s`' % os.environ.get('FFDEC_TAG','?'), '',
+                    'Source: `%s` (%d bytes)' % (SRC, len(orig)), '']
+
+          # --- exact usage from FFDec itself ---
+          rc, htxt = run(['-help','-importScript'])
+          open('docs/help-importScript.txt','w').write(htxt)
+          usage, ph = None, []
+          for line in htxt.splitlines():
+              if '-importScript' in line and '<' in line:
+                  usage = line.strip()
+                  ph = re.findall(r'<([^>]+)>', usage)
+                  break
+          print('usage line:', usage)
+          print('placeholders:', ph)
+          report += ['Detected usage:', '```', usage or '(not found)', '```', '']
+
+          def from_usage(inp, out, script):
+              if not ph: return None
+              vals = []
+              for name in ph:
+                  n = name.lower()
+                  if any(k in n for k in ('out','target','new','result')): vals.append(out)
+                  elif 'swf' in n: vals.append(inp)
+                  elif any(k in n for k in ('script','as3','dir','folder','path','file','source','import')): vals.append(script)
+                  else: return None
+              return ['-importScript'] + vals
+
+          def valid(path):
+              if not os.path.isfile(path): return False, 'no output file'
+              b = open(path,'rb').read()
+              if len(b) < 64: return False, 'output too small'
+              if b[:3] not in (b'FWS', b'CWS', b'ZWS'): return False, 'bad SWF signature'
+              if b == orig: return False, 'identical to source (no change applied)'
+              return True, 'ok %d bytes' % len(b)
+
+          cur = SRC
+          applied = []
+          for idx, f in enumerate(FILES):
+              print('::group::import %s' % f)
+              win  = os.path.join(WORK, 'in_%d.swf' % idx)
+              wout = os.path.join(WORK, 'out_%d.swf' % idx)
+              shutil.copyfile(cur, win)
+              if os.path.exists(wout): os.remove(wout)
+
+              cands = []
+              u = from_usage(win, wout, f)
+              if u: cands.append(u)
+              cands += [
+                  ['-importScript', win, wout, f],
+                  ['-importScript', win, f, wout],
+                  ['-importScript', f, win, wout],
+                  ['-importScript', wout, win, f],
+                  ['-importScript', win, f],
+              ]
+
+              done = False
+              for c in cands:
+                  if os.path.exists(wout): os.remove(wout)
+                  shutil.copyfile(cur, win)
+                  rc, log = run(c)
+                  tail = '\n'.join(log.strip().splitlines()[-12:])
+                  ok1, m1 = valid(wout)
+                  ok2, m2 = valid(win)
+                  print('try:', ' '.join(c[1:]))
+                  print('  rc=%s  out=[%s]  inplace=[%s]' % (rc, m1, m2))
+                  if tail: print('  log:', tail.replace('\n','\n       '))
+                  if ok1:
+                      cur = wout; applied.append((f, ' '.join(c))); done = True
+                      report.append('- `%s` -> `%s`' % (f, ' '.join(c)))
+                      break
+                  if ok2:
+                      cur = win; applied.append((f, ' '.join(c) + '  (in-place)')); done = True
+                      report.append('- `%s` -> `%s` (in-place)' % (f, ' '.join(c)))
+                      break
+              print('::endgroup::')
+              if not done:
+                  report += ['', '## FAILED on `%s`' % f, '',
+                             'None of the syntaxes produced a changed, valid SWF.',
+                             'See `docs/help-importScript.txt` for the real syntax.']
+                  open('docs/recompile-report.md','w').write('\n'.join(report))
+                  raise SystemExit('import failed for: ' + f)
+
+          final = os.path.join(DIST, NAME + '-mod.swf')
+          shutil.copyfile(cur, final)
+          data = open(final,'rb').read()
+
+          # --- independent parse check with -dumpAS3 ---
+          rc, log = run(['-dumpAS3', final])
+          open('docs/dumpAS3-mod.txt','w').write(log)
+          listed = len([l for l in log.splitlines() if l.strip()])
+          print('dumpAS3 rc=%s lines=%d' % (rc, listed))
+          if rc != 0 or listed < 5:
+              report += ['', '## WARNING: output did not parse cleanly',
+                         '`-dumpAS3` rc=%s, lines=%d' % (rc, listed), '',
+                         '```', '\n'.join(log.splitlines()[-25:]), '```']
+
+          report += ['', '## Result', '',
+                     'Output: `%s`' % final, '',
+                     '| | bytes |', '|---|---:|',
+                     '| source | %d |' % len(orig),
+                     '| modified | %d |' % len(data),
+                     '| delta | %+d |' % (len(data)-len(orig)), '',
+                     'Applied %d script(s).' % len(applied), '',
+                     'Parse check: `-dumpAS3` rc=%s, %d lines' % (rc, listed)]
+          open('docs/recompile-report.md','w').write('\n'.join(report))
+          print('DONE ->', final, len(data), 'bytes')
+          PY
+
+      - name: Commit result
+        if: always()
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f dist docs
+          if git diff --cached --quiet; then
+            echo "nothing to commit"
+          else
+            git commit -m "recompile: ${SWF_NAME}-mod.swf via FFDec ${FFDEC_TAG}"
+            git push
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: swf-modified
+          path: |
+            dist/*.swf
+            docs/recompile-report.md
+            docs/help-importScript.txt
+            docs/dumpAS3-mod.txt
+          if-no-files-found: warn

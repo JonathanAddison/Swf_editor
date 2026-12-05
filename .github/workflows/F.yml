@@ -1,134 +1,134 @@
-name: Find native callers
+name: Find table users
 
 on:
   workflow_dispatch:
     inputs:
       so:
-        description: 'libCore.so path in repo'
         required: true
         default: 'libCore.so'
-      func:
-        description: 'VA of reporter function'
+      slot:
+        description: 'VA of the function-pointer slot'
         required: true
-        default: '0x116C58'
-      str:
-        description: 'VA of the method-name string'
+        default: '0xe34710'
+      span:
+        description: 'bytes around slot to inspect'
         required: true
-        default: '0x116CF0'
+        default: '0x400'
 
 jobs:
-  xref:
+  scan:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Scan for BL / ADR / literal xrefs
+      - name: Dump table and find references
         env:
           SO: ${{ inputs.so }}
-          FUNC: ${{ inputs.func }}
-          STR: ${{ inputs.str }}
+          SLOT: ${{ inputs.slot }}
+          SPAN: ${{ inputs.span }}
         run: |
           mkdir -p docs
           python3 - <<'PY'
           import os, struct
-
-          path = os.environ['SO']
-          FUNC = int(os.environ['FUNC'], 16)
-          STR  = int(os.environ['STR'], 16)
-          b = open(path,'rb').read()
+          b = open(os.environ['SO'],'rb').read()
+          SLOT = int(os.environ['SLOT'],16)
+          SPAN = int(os.environ['SPAN'],16)
           u16 = lambda o: struct.unpack_from('<H', b, o)[0]
           u32 = lambda o: struct.unpack_from('<I', b, o)[0]
-
-          assert b[:4] == b'\x7fELF', 'not ELF'
-          assert b[4] == 1, 'expected ELF32 (ARM32)'
           phoff, phentsz, phnum = u32(0x1C), u16(0x2A), u16(0x2C)
-          segs = []
-          lines = ['# Native xref report','',
-                   'File: `%s` (%d bytes)' % (path, len(b)),
-                   'Target function: `%s`' % hex(FUNC),
-                   'Target string: `%s`' % hex(STR), '',
-                   '## PT_LOAD segments','',
-                   '| p_offset | p_vaddr | p_filesz | flags |','|---|---|---|---|']
+          segs=[]
           for i in range(phnum):
-              o = phoff + i*phentsz
-              ptype = u32(o)
-              if ptype != 1: continue
-              off, va, fsz, flags = u32(o+4), u32(o+8), u32(o+16), u32(o+24)
-              segs.append((off, va, fsz, flags))
-              lines.append('| %s | %s | %s | %d |' % (hex(off), hex(va), hex(fsz), flags))
-
-          def off2va(o):
-              for off, va, fsz, fl in segs:
-                  if off <= o < off+fsz: return va + (o-off)
+              o=phoff+i*phentsz
+              if u32(o)!=1: continue
+              segs.append((u32(o+4),u32(o+8),u32(o+16),u32(o+24)))
+          def v2o(v):
+              for off,va,fsz,fl in segs:
+                  if va<=v<va+fsz: return off+(v-va)
               return None
-          def va2off(v):
-              for off, va, fsz, fl in segs:
-                  if va <= v < va+fsz: return off + (v-va)
+          def o2v(o):
+              for off,va,fsz,fl in segs:
+                  if off<=o<off+fsz: return va+(o-off)
               return None
+          EX=[s for s in segs if s[3]&1]
+          def is_code(v): return any(va<=v<va+fsz for off,va,fsz,fl in EX)
 
-          lines += ['', 'File offset %s -> VA %s' % (hex(FUNC), hex(off2va(FUNC) or 0)),
-                    '> اگر VA با آفست فرق دارد، مقدار درست را در ورودی `func` بگذار.', '']
+          LO, HI = SLOT-SPAN, SLOT+SPAN
+          L=['# Table analysis','',
+             'slot VA `%s` (file `%s`)'%(hex(SLOT),hex(v2o(SLOT) or 0)),
+             'window `%s .. %s`'%(hex(LO),hex(HI)),'',
+             '## Pointer table dump','',
+             '| VA | value | target bytes | kind |','|---|---|---|---|']
+          o=v2o(LO)
+          end=v2o(HI)
+          while o is not None and end is not None and o+4<=end:
+              v=u32(o); va=o2v(o)
+              if v&1 and is_code(v&~1):
+                  t=v2o(v&~1)
+                  head=b[t:t+8] if t is not None else b''
+                  hx=' '.join('%02X'%x for x in head)
+                  kind='real'
+                  if head[:2]==b'\x70\x47': kind='STUB void'
+                  elif head[:4]==b'\x00\x20\x70\x47': kind='STUB ret0'
+                  elif head[:4]==b'\x01\x20\x70\x47': kind='STUB ret1'
+                  mark=' **<== our slot**' if va==SLOT else ''
+                  L.append('| `%s` | `%s` | `%s` | %s%s |'%(hex(va),hex(v),hx,kind,mark))
+              o+=4
 
-          bl_hits, adr_hits, lit_hits = [], [], []
-          for off, va, fsz, flags in segs:
-              if not (flags & 1): continue
-              end = off + fsz - 4
-              o = off
-              while o < end:
-                  h1 = u16(o); h2 = u16(o+2)
-                  a = va + (o - off)
-                  if (h1 & 0xF800) == 0xF000 and (h2 & 0xC000) == 0xC000:
-                      S = (h1 >> 10) & 1
-                      J1 = (h2 >> 13) & 1
-                      J2 = (h2 >> 11) & 1
-                      I1 = (~(J1 ^ S)) & 1
-                      I2 = (~(J2 ^ S)) & 1
-                      imm = (S<<24)|(I1<<23)|(I2<<22)|((h1 & 0x3FF)<<12)|((h2 & 0x7FF)<<1)
-                      if S: imm -= (1<<25)
-                      tgt = (a + 4 + imm) & 0xFFFFFFFF
-                      if tgt in (FUNC, FUNC & ~1):
-                          kind = 'bl' if (h2 & 0x1000) else 'blx'
-                          bl_hits.append((a, o, kind))
-                  if (h1 & 0xF800) == 0xA000:
-                      tgt = ((a + 4) & ~3) + (h1 & 0xFF)*4
-                      if tgt == STR: adr_hits.append((a, o, 'add r%d, pc, #%d' % ((h1>>8)&7, (h1&0xFF)*4)))
-                  if (h1 & 0xF800) == 0x4800:
-                      lit = ((a + 4) & ~3) + (h1 & 0xFF)*4
-                      lo = va2off(lit)
-                      if lo is not None and lo+4 <= len(b):
-                          v = u32(lo)
-                          if v in (FUNC, FUNC|1, STR): lit_hits.append((a, o, 'ldr -> [%s] = %s' % (hex(lit), hex(v))))
-                  o += 2
+          refs=[]; raws=[]
+          for off,va,fsz,fl in EX:
+              o=off; stop=off+fsz-4
+              while o<stop:
+                  a=va+(o-off); h=u16(o)
+                  if (h&0xF800)==0xA000:
+                      t=((a+4)&~3)+(h&0xFF)*4
+                      if LO<=t<=HI: refs.append((a,'ADR -> %s'%hex(t)))
+                  if (h&0xF800)==0x4800:
+                      rd=(h>>8)&7
+                      lit=((a+4)&~3)+(h&0xFF)*4
+                      lo=v2o(lit)
+                      if lo is not None and lo+4<=len(b):
+                          V=u32(lo)
+                          n=o+2
+                          if n<stop:
+                              hn=u16(n)
+                              same=((hn&0xFF87)==0x4478 and (hn&7)==rd) or ((hn&0xFF87)==0x44F8 and (8+(hn&7))==rd)
+                              if same:
+                                  res=(V+a+6)&0xFFFFFFFF
+                                  if LO<=res<=HI:
+                                      refs.append((a,'ldr+add -> %s'%hex(res)))
+                                  ro=v2o(res)
+                                  if ro is not None and ro+4<=len(b):
+                                      dv=u32(ro)
+                                      if LO<=dv<=HI:
+                                          refs.append((a,'ldr+add+ldr -> [%s]=%s'%(hex(res),hex(dv))))
+                          if LO<=V<=HI: refs.append((a,'literal value %s'%hex(V)))
+                  o+=2
+          for v in range(LO,HI,4):
+              pat=struct.pack('<I',v)
+              i=b.find(pat)
+              while i>=0:
+                  if not is_code(o2v(i) or 0): raws.append((i,o2v(i),hex(v)))
+                  i=b.find(pat,i+1)
 
-          for name, hits in (('BL/BLX callers of the function', bl_hits),
-                             ('ADR references to the string', adr_hits),
-                             ('Literal loads', lit_hits)):
-              lines += ['', '## %s (%d)' % (name, len(hits)), '']
-              if hits:
-                  lines += ['| VA | file offset | detail |','|---|---|---|']
-                  for a, o, d in hits[:200]:
-                      lines.append('| `%s` | `%s` | %s |' % (hex(a), hex(o), d))
-              else:
-                  lines.append('(none)')
+          L+=['','## Code referencing the table window (%d)'%len(refs),'']
+          if refs:
+              L+=['| VA | detail |','|---|---|']
+              seen=set()
+              for a,d in refs:
+                  if (a,d) in seen: continue
+                  seen.add((a,d))
+                  L.append('| `%s` | %s |'%(hex(a),d))
+          else: L.append('(none)')
+          L+=['','## Data pointers into the window (%d)'%len(raws),'']
+          if raws:
+              L+=['| file offset | VA | points to |','|---|---|---|']
+              for i,v,t in raws[:150]: L.append('| `%s` | `%s` | `%s` |'%(hex(i),hex(v or 0),t))
+          else: L.append('(none)')
 
-          raw = []
-          for want in (FUNC, FUNC|1, STR):
-              pat = struct.pack('<I', want)
-              i = b.find(pat)
-              while i >= 0:
-                  raw.append((hex(i), hex(off2va(i) or 0), hex(want)))
-                  i = b.find(pat, i+1)
-          lines += ['', '## Raw pointer occurrences (%d)' % len(raw), '']
-          if raw:
-              lines += ['| file offset | VA | value |','|---|---|---|']
-              for o, v, w in raw[:200]: lines.append('| `%s` | `%s` | `%s` |' % (o, v, w))
-          else:
-              lines.append('(none — expected for pure BL calls)')
-
-          open('docs/xref-report.md','w').write('\n'.join(lines))
-          print('\n'.join(lines))
+          open('docs/table-report.md','w').write('\n'.join(L))
+          print('\n'.join(L[:120]))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: xref-report
-          path: docs/xref-report.md
+          name: table-report
+          path: docs/table-report.md

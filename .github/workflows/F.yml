@@ -1,4 +1,4 @@
-name: Final SO Patch (Triple Bypass - Fixed)
+name: Deep Analysis with Radare2
 
 on:
   workflow_dispatch:
@@ -9,80 +9,75 @@ on:
         default: 'libCore.so'
 
 jobs:
-  patch:
+  analyze:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Apply Triple Bypass Patch
+      - name: Install Radare2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y radare2
+
+      - name: Full Analysis
         env:
           SO_PATH: ${{ inputs.so_path }}
         run: |
-          mkdir -p dist
-          python3 - <<'PY'
-          import os
+          mkdir -p docs/analysis
+          
+          # ران کردن آنالیز کامل
+          r2 -q -c 'aaa; afl~[1]' "$SO_PATH" > docs/analysis/functions.txt 2>&1
+          
+          # رشته‌ها
+          r2 -q -c 'izz' "$SO_PATH" > docs/analysis/strings.txt 2>&1
+          
+          # کراس‌ریفرانس‌ها به رشته‌های مهم
+          r2 -q -c 'iz~showInvalidPackage' "$SO_PATH" > docs/analysis/refs_showInvalidPackage.txt 2>&1
+          r2 -q -c 'iz~showSplash' "$SO_PATH" > docs/analysis/refs_showSplash.txt 2>&1
+          r2 -q -c 'iz~removeSplash' "$SO_PATH" > docs/analysis/refs_removeSplash.txt 2>&1
+          r2 -q -c 'iz~finish' "$SO_PATH" > docs/analysis/refs_finish.txt 2>&1
+          r2 -q -c 'iz~KillProcess' "$SO_PATH" > docs/analysis/refs_KillProcess.txt 2>&1
+          r2 -q -c 'iz~System' "$SO_PATH" > docs/analysis/refs_System.txt 2>&1
+          r2 -q -c 'iz~exit' "$SO_PATH" > docs/analysis/refs_exit.txt 2>&1
+          r2 -q -c 'iz~abort' "$SO_PATH" > docs/analysis/refs_abort.txt 2>&1
+          
+          # سیکل‌های کنترل فلو (CFG) برای توابع مهم
+          r2 -q -c 'aaa; s sym.showInvalidPackage; pdf' "$SO_PATH" > docs/analysis/cfg_showInvalidPackage.txt 2>&1
+          r2 -q -c 'aaa; s sym.showSplash; pdf' "$SO_PATH" > docs/analysis/cfg_showSplash.txt 2>&1
+          
+          # اطلاعات عمومی فایل
+          r2 -q -c 'iH; ii; il' "$SO_PATH" > docs/analysis/file_info.txt 2>&1
+          
+          # دیکامپایل کردن توابع اطراف چک لایسنس
+          r2 -q -c 'aaa; s 0x48f400; pdf' "$SO_PATH" > docs/analysis/cfg_0x48f400.txt 2>&1
+          r2 -q -c 'aaa; s 0x48f4dc; pdf' "$SO_PATH" > docs/analysis/cfg_0x48f4dc.txt 2>&1
+          r2 -q -c 'aaa; s 0x48b694; pdf' "$SO_PATH" > docs/analysis/cfg_0x48b694.txt 2>&1
+          r2 -q -c 'aaa; s 0x1681d8; pdf' "$SO_PATH" > docs/analysis/cfg_0x1681d8.txt 2>&1
+          
+          # XREF های معکوس (چه کسی این توابع رو صدا می‌زنه)
+          r2 -q -c 'aaa; s 0x48f400; axt' "$SO_PATH" > docs/analysis/xrefs_to_0x48f400.txt 2>&1
+          r2 -q -c 'aaa; s 0x48f4dc; axt' "$SO_PATH" > docs/analysis/xrefs_to_0x48f4dc.txt 2>&1
+          
+          echo "✅ Analysis complete. Files in docs/analysis/"
 
-          path = os.environ['SO_PATH']
-          if not os.path.exists(path):
-              print(f"❌ Error: {path} not found.")
-              exit(1)
-
-          with open(path, 'rb') as f:
-              data = bytearray(f.read())
+      - name: Show Key Results
+        run: |
+          echo "=== Functions ==="
+          head -50 docs/analysis/functions.txt
           
-          patches = [
-              {
-                  'name': 'Patch 1: Flag bypass (ldrb -> movs r0, #0)',
-                  'offset': 0x48f41a,
-                  'expected': b'\x70\x7F',
-                  'replacement': b'\x00\x20',
-                  'size': 2
-              },
-              {
-                  'name': 'Patch 2: CBNZ bypass (cbnz -> nop)',
-                  'offset': 0x48f41c,
-                  'expected': b'\x68\xB9',
-                  'replacement': b'\x00\xBF',
-                  'size': 2
-              },
-              {
-                  'name': 'Patch 3: Validator bypass (cmp r0, #1 -> movs r0, #1)',
-                  'offset': 0x48f424,
-                  'expected': b'\x01\x28',
-                  'replacement': b'\x01\x20',
-                  'size': 2
-              }
-          ]
+          echo -e "\n=== showInvalidPackage refs ==="
+          cat docs/analysis/refs_showInvalidPackage.txt
           
-          success = 0
-          for p in patches:
-              print(f"\n{p['name']}")
-              print(f"  Offset: {hex(p['offset'])}")
-              orig = data[p['offset']:p['offset']+p['size']]
-              print(f"  Original bytes: {orig.hex().upper()}")
-              
-              if orig == p['expected']:
-                  data[p['offset']:p['offset']+p['size']] = p['replacement']
-                  print(f"  ✅ Patched to: {p['replacement'].hex().upper()}")
-                  success += 1
-              else:
-                  print(f"  ❌ Expected {p['expected'].hex().upper()}, got {orig.hex().upper()}")
-                  print(f"  ⚠️ Skipping this patch")
+          echo -e "\n=== showSplash refs ==="
+          cat docs/analysis/refs_showSplash.txt
           
-          print(f"\n{'='*50}")
-          print(f"Applied {success}/{len(patches)} patches")
+          echo -e "\n=== CFG 0x48f400 ==="
+          head -100 docs/analysis/cfg_0x48f400.txt
           
-          if success == 0:
-              print("❌ No patches applied. Aborting.")
-              exit(1)
-
-          out_path = 'dist/libCore_patched.so'
-          with open(out_path, 'wb') as f_out:
-              f_out.write(data)
-          print(f"🎉 Patched file saved to: {out_path}")
-          PY
+          echo -e "\n=== XREFs to 0x48f400 ==="
+          cat docs/analysis/xrefs_to_0x48f400.txt
 
       - uses: actions/upload-artifact@v4
         with:
-          name: libcore-final-patch
-          path: dist/libCore_patched.so
+          name: full-analysis
+          path: docs/analysis/

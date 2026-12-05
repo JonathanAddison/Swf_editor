@@ -467,7 +467,7 @@ package de.sponsorads.thesign.model
             }
             i++;
          }
-         return false;
+         return true;
       }
       
       public function isPremium(identifier:String) : Boolean

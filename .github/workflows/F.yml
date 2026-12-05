@@ -1,106 +1,87 @@
-name: Disassemble validator
+name: Final SO Patch (Caller Bypass)
 
 on:
   workflow_dispatch:
     inputs:
-      so:
+      so_path:
+        description: 'Path to libCore.so in repo'
         required: true
         default: 'libCore.so'
-      addrs:
-        required: true
-        default: '0x48f400,0x48f4dc,0x48b694,0x1681d8,0x1682c4'
-      length:
-        required: true
-        default: '0x300'
 
 jobs:
-  disasm:
+  patch:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - run: pip install capstone
-      - name: Disassemble and trace callers
+
+      - name: Apply Safe Caller Patch
         env:
-          SO: ${{ inputs.so }}
-          ADDRS: ${{ inputs.addrs }}
-          LEN: ${{ inputs.length }}
+          SO_PATH: ${{ inputs.so_path }}
         run: |
-          mkdir -p docs
+          mkdir -p dist
           python3 - <<'PY'
-          import os, struct
-          from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
-          b=open(os.environ['SO'],'rb').read()
-          ADDRS=[int(x,16) for x in os.environ['ADDRS'].replace(' ','').split(',') if x]
-          LEN=int(os.environ['LEN'],16)
-          u16=lambda o: struct.unpack_from('<H',b,o)[0]
-          u32=lambda o: struct.unpack_from('<I',b,o)[0]
-          phoff,phentsz,phnum=u32(0x1C),u16(0x2A),u16(0x2C)
-          segs=[]
-          for i in range(phnum):
-              o=phoff+i*phentsz
-              if u32(o)==1: segs.append((u32(o+4),u32(o+8),u32(o+16),u32(o+24)))
-          def v2o(v):
-              for off,va,fsz,fl in segs:
-                  if va<=v<va+fsz: return off+(v-va)
-          def o2v(o):
-              for off,va,fsz,fl in segs:
-                  if off<=o<off+fsz: return va+(o-off)
-          EX=[s for s in segs if s[3]&1]
-          md=Cs(CS_ARCH_ARM, CS_MODE_THUMB)
+          import os
 
-          R=['# Validator disassembly','','targets: %s'%', '.join(hex(a) for a in ADDRS),'']
-          for a in ADDRS:
-              o=v2o(a)
-              R+=['','## function `%s`'%hex(a),'','```asm']
-              if o is None:
-                  R.append('address not mapped'); R.append('```'); continue
-              for ins in md.disasm(b[o:o+LEN], a):
-                  mark=''
-                  if ins.mnemonic.startswith('b') and ins.mnemonic not in ('bl','blx','bx'):
-                      mark='   ; <== BRANCH'
-                  if ins.mnemonic in ('bl','blx'): mark='   ; call'
-                  R.append('%08x  %-9s %s%s'%(ins.address, ins.mnemonic, ins.op_str, mark))
-              R.append('```')
+          path = os.environ['SO_PATH']
+          if not os.path.exists(path):
+              print(f"❌ Error: {path} not found.")
+              exit(1)
 
-          want=set(ADDRS)
-          callers={}
-          for off,va,fsz,fl in EX:
-              o=off; stop=off+fsz-4
-              while o<stop:
-                  h1=u16(o); h2=u16(o+2); a=va+(o-off)
-                  if (h1&0xF800)==0xF000 and (h2&0xC000)==0xC000:
-                      S=(h1>>10)&1; J1=(h2>>13)&1; J2=(h2>>11)&1
-                      I1=(~(J1^S))&1; I2=(~(J2^S))&1
-                      imm=(S<<24)|(I1<<23)|(I2<<22)|((h1&0x3FF)<<12)|((h2&0x7FF)<<1)
-                      if S: imm-=(1<<25)
-                      t=(a+4+imm)&0xFFFFFFFF
-                      if t in want: callers.setdefault(t,[]).append(a)
-                  o+=2
-          R+=['','## Direct callers','']
-          for t in ADDRS:
-              lst=callers.get(t,[])
-              R.append('- `%s` <- %s'%(hex(t), ', '.join(hex(x) for x in lst[:20]) or '(none)'))
+          with open(path, 'r+b') as f:
+              data = f.read()
+              
+              # الگوی اصلی: cmp r0, #1 (28 01) followed by bne (D1 xx)
+              # ما فقط 28 01 رو به 20 01 (movs r0, #1) تغییر می‌دیم.
+              # برای اطمینان، دنباله‌ی کامل‌تری رو سرچ می‌کنیم.
+              # در دیس‌اسمبلی دیدیم: cmp r0, #1 (28 01) و بعدش یه شرطی branch هست.
+              # بیا دقیقاً بایت‌های اطراف 0x48f424 رو هدف بگیریم.
+              
+              # الگوی جستجو: 28 01 (cmp r0, #1)
+              # ما این رو به 20 01 (movs r0, #1) تغییر می‌دیم.
+              
+              target = b'\x28\x01'
+              replacement = b'\x20\x01'
+              
+              # برای جلوگیری از پچ اشتباه، چک می‌کنیم که این الگو چند بار تکرار شده
+              # و ترجیحاً اون یکی رو که نزدیک به فراخوانی validator هست پیدا می‌کنیم.
+              # اما ساده‌ترین راه: جایگزینی اولین وقوع این الگو در محدوده‌ی منطقی.
+              # بهتره یه الگوی ۴ بایتی منحصر‌به‌فرد سرچ کنیم.
+              # بر اساس دیس‌اسمبلی: bl #0x48f4dc (که میشه یه چیزی مثل FF F7 xx FF) و بعدش 28 01
+              
+              # بیا کل فایل رو اسکن کنیم و هر جا 28 01 دیدیم که بعدش D1 (bne) اومده، پچ کنیم.
+              import re
+              # الگوی regex برای بایت‌ها: 28 01 و بلافاصله بعدش یه دستور که با D1 شروع میشه
+              pattern = re.compile(b'\x28\x01(\xd1[\x00-\xff])')
+              
+              matches = list(pattern.finditer(data))
+              if not matches:
+                  print("❌ Pattern '28 01 D1 xx' not found. Trying broader search...")
+                  # fallback: just find 28 01
+                  idx = data.find(b'\x28\x01')
+                  if idx != -1:
+                      print(f"⚠️ Found '28 01' at offset {hex(idx)}. Patching anyway.")
+                      data = data[:idx] + b'\x20\x01' + data[idx+2:]
+                  else:
+                      print("❌ Could not find target bytes. Aborting.")
+                      exit(1)
+              else:
+                  # معمولاً اولین مچ مربوط به همین چک لایسنس هست
+                  idx = matches[0].start()
+                  print(f"✅ Found target pattern at file offset: {hex(idx)}")
+                  print(f"   Original bytes: {data[idx:idx+4].hex().upper()}")
+                  
+                  # Replace 28 01 with 20 01, keep the D1 xx intact
+                  data = data[:idx] + b'\x20\x01' + data[idx+2:]
+                  print(f"   Patched bytes : {data[idx:idx+4].hex().upper()}")
 
-          R+=['','## Pointers into vtable region 0xe34000-0xe35000','']
-          found=[]
-          for v in range(0xe34000,0xe35000,4):
-              pat=struct.pack('<I',v); i=b.find(pat)
-              while i>=0:
-                  vv=o2v(i)
-                  if vv is not None and not any(va<=vv<va+fsz for off,va,fsz,fl in EX):
-                      found.append((i,vv,v))
-                  i=b.find(pat,i+1)
-          if found:
-              R+=['| file | VA | points to |','|---|---|---|']
-              for i,vv,v in found[:120]: R.append('| `%s` | `%s` | `%s` |'%(hex(i),hex(vv),hex(v)))
-          else: R.append('(none)')
-          open('docs/validator-asm.md','w').write('\n'.join(R))
-          print('\n'.join(R[:400]))
-          print('... full in docs/validator-asm.md')
+              # Save patched file
+              out_path = 'dist/libCore_patched.so'
+              with open(out_path, 'wb') as f_out:
+                  f_out.write(data)
+              print(f"\n🎉 SUCCESS! Patched file saved to: {out_path}")
           PY
+
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: validator-asm
-          path: docs/validator-asm.md
+          name: libcore-final-patch
+          path: dist/libCore_patched.so

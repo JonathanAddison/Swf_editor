@@ -1,88 +1,33 @@
-name: Final SO Patch (Triple Bypass)
+name: Dump Bytes
 
 on:
   workflow_dispatch:
     inputs:
       so_path:
-        description: 'Path to libCore.so in repo'
         required: true
         default: 'libCore.so'
 
 jobs:
-  patch:
+  dump:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Apply Triple Bypass Patch
+      - name: Dump bytes
         env:
           SO_PATH: ${{ inputs.so_path }}
         run: |
-          mkdir -p dist
           python3 - <<'PY'
           import os
-
           path = os.environ['SO_PATH']
-          if not os.path.exists(path):
-              print(f"❌ Error: {path} not found.")
-              exit(1)
-
           with open(path, 'rb') as f:
-              data = bytearray(f.read())
+              data = f.read()
           
-          patches = [
-              {
-                  'name': 'Flag bypass (ldrb -> movs r0, #0)',
-                  'offset': 0x48f41a,
-                  'expected': b'\xF8\x46\x00\x1D',
-                  'replacement': b'\x20\x00\xBF\x00',
-                  'size': 4
-              },
-              {
-                  'name': 'CBNZ bypass (cbnz -> nop)',
-                  'offset': 0x48f41c,
-                  'expected': b'\xB9\x0E',
-                  'replacement': b'\xBF\x00',
-                  'size': 2
-              },
-              {
-                  'name': 'Validator bypass (cmp r0, #1 -> movs r0, #1)',
-                  'offset': 0x48f424,
-                  'expected': b'\x28\x01',
-                  'replacement': b'\x20\x01',
-                  'size': 2
-              }
-          ]
+          start = 0x48f400
+          end = 0x48f450
           
-          success = 0
-          for i, p in enumerate(patches, 1):
-              print(f"\nPatch {i}: {p['name']}")
-              print(f"  Offset: {hex(p['offset'])}")
-              orig = data[p['offset']:p['offset']+p['size']]
-              print(f"  Original: {orig.hex().upper()}")
-              
-              if orig == p['expected']:
-                  data[p['offset']:p['offset']+p['size']] = p['replacement']
-                  print(f"  ✅ Patched to: {p['replacement'].hex().upper()}")
-                  success += 1
-              else:
-                  print(f"  ❌ Expected {p['expected'].hex().upper()}, got {orig.hex().upper()}")
-                  print(f"  ⚠️ Skipping this patch")
-          
-          print(f"\n{'='*50}")
-          print(f"Applied {success}/{len(patches)} patches")
-          
-          if success == 0:
-              print("❌ No patches applied. Aborting.")
-              exit(1)
-
-          out_path = 'dist/libCore_patched.so'
-          with open(out_path, 'wb') as f_out:
-              f_out.write(data)
-          print(f"🎉 Patched file saved to: {out_path}")
+          print("Byte dump from 0x48f400 to 0x48f450:")
+          print()
+          for i in range(start, end, 16):
+              hex_str = ' '.join(f'{b:02X}' for b in data[i:i+16])
+              print(f'{i:08X}: {hex_str}')
           PY
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: libcore-triple-patch
-          path: dist/libCore_patched.so

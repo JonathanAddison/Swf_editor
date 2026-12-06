@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   ghidra-lab:
-    name: Ubuntu Desktop + Ghidra + lib.so
+    name: Ubuntu Desktop + Ghidra + libCore.so
     runs-on: ubuntu-latest
     timeout-minutes: 350
 
@@ -27,7 +27,7 @@ jobs:
         uses: actions/checkout@v4
 
       # =========================================
-      # 2. Validate lib.so
+      # 2. Validate libCore.so
       # =========================================
 
       - name: Validate ELF Library
@@ -38,22 +38,22 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y file binutils curl jq
 
-          if [[ ! -s "$GITHUB_WORKSPACE/lib.so" ]]; then
-            echo "ERROR: lib.so is missing from repository root."
+          if [[ ! -s "$GITHUB_WORKSPACE/libCore.so" ]]; then
+            echo "ERROR: libCore.so is missing from repository root."
             exit 1
           fi
 
           mkdir -p ghidra-output ghidra-config
 
-          file lib.so | tee ghidra-output/file-info.txt
+          file libCore.so | tee ghidra-output/file-info.txt
 
-          if ! readelf -h lib.so > ghidra-output/elf-header.txt; then
+          if ! readelf -h libCore.so > ghidra-output/elf-header.txt; then
             echo "ERROR: Invalid ELF file."
             exit 1
           fi
 
-          readelf -d lib.so > ghidra-output/elf-dynamic.txt || true
-          readelf -Ws lib.so > ghidra-output/elf-symbols.txt || true
+          readelf -d libCore.so > ghidra-output/elf-dynamic.txt || true
+          readelf -Ws libCore.so > ghidra-output/elf-symbols.txt || true
 
           echo "ELF architecture:"
           grep -E 'Class:|Data:|Machine:|Type:' \
@@ -265,7 +265,7 @@ jobs:
       # 6. Automated Ghidra Analysis
       # =========================================
 
-      - name: Analyze lib.so
+      - name: Analyze libCore.so
         shell: bash
         run: |
           set -euo pipefail
@@ -281,7 +281,7 @@ jobs:
             /opt/ghidra/support/analyzeHeadless \
               /output/GhidraProjects \
               LibAnalysis \
-              -import /workspace/lib.so \
+              -import /workspace/libCore.so \
               -overwrite
           ' 2>&1 | tee ghidra-output/analysis.log
 
@@ -394,7 +394,7 @@ jobs:
           echo "/output/GhidraProjects/LibAnalysis"
           echo ""
           echo "Original ELF:"
-          echo "/workspace/lib.so"
+          echo "/workspace/libCore.so"
           echo ""
           echo "========================================"
           echo "Keep this workflow running."

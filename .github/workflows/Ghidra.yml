@@ -1,0 +1,431 @@
+
+name: Ghidra Super Desktop and ELF Analyzer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ghidra-super-desktop
+  cancel-in-progress: true
+
+jobs:
+  ghidra-lab:
+    name: Ubuntu Desktop + Ghidra + lib.so
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+
+      # =========================================
+      # 1. Checkout repository
+      # =========================================
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # =========================================
+      # 2. Validate lib.so
+      # =========================================
+
+      - name: Validate ELF Library
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y file binutils curl jq
+
+          if [[ ! -s "$GITHUB_WORKSPACE/lib.so" ]]; then
+            echo "ERROR: lib.so is missing from repository root."
+            exit 1
+          fi
+
+          mkdir -p ghidra-output ghidra-config
+
+          file lib.so | tee ghidra-output/file-info.txt
+
+          if ! readelf -h lib.so > ghidra-output/elf-header.txt; then
+            echo "ERROR: Invalid ELF file."
+            exit 1
+          fi
+
+          readelf -d lib.so > ghidra-output/elf-dynamic.txt || true
+          readelf -Ws lib.so > ghidra-output/elf-symbols.txt || true
+
+          echo "ELF architecture:"
+          grep -E 'Class:|Data:|Machine:|Type:' \
+            ghidra-output/elf-header.txt || true
+
+      # =========================================
+      # 3. Start Ubuntu XFCE Desktop
+      # =========================================
+
+      - name: Start Webtop Desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker pull lscr.io/linuxserver/webtop:ubuntu-xfce
+
+          docker run -d \
+            --name webtop \
+            --init \
+            --shm-size=2gb \
+            --memory=6g \
+            --cpus=2 \
+            -p 127.0.0.1:3000:3000 \
+            -e PUID=1000 \
+            -e PGID=1000 \
+            -e TZ=UTC \
+            -v "$GITHUB_WORKSPACE/ghidra-config:/config" \
+            -v "$GITHUB_WORKSPACE:/workspace:ro" \
+            -v "$GITHUB_WORKSPACE/ghidra-output:/output" \
+            lscr.io/linuxserver/webtop:ubuntu-xfce
+
+          echo "Waiting for Webtop..."
+
+          for i in $(seq 1 60); do
+
+            if curl -fsS http://127.0.0.1:3000/ >/dev/null; then
+              echo "Webtop is ready."
+              exit 0
+            fi
+
+            if [[ "$(docker inspect -f '{{.State.Running}}' webtop)" != "true" ]]; then
+              docker logs webtop
+              exit 1
+            fi
+
+            sleep 5
+          done
+
+          docker logs webtop
+          exit 1
+
+      # =========================================
+      # 4. Install Java 25 and Ghidra
+      # =========================================
+
+      - name: Install Java and Ghidra
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker exec -i -u root webtop bash -s <<'INSTALL'
+
+          set -euo pipefail
+
+          apt-get update
+
+          apt-get install -y \
+            curl \
+            wget \
+            jq \
+            unzip \
+            ca-certificates \
+            file \
+            binutils \
+            python3 \
+            python3-pip \
+            git
+
+          # Install Java 25
+
+          echo "Installing Java 25..."
+
+          mkdir -p /opt/jdk25
+
+          curl -fL --retry 3 \
+            "https://api.adoptium.net/v3/binary/latest/25/ga/linux/x64/jdk/hotspot/normal/eclipse" \
+            -o /tmp/jdk25.tar.gz
+
+          tar -xzf /tmp/jdk25.tar.gz \
+            -C /opt/jdk25 \
+            --strip-components=1
+
+          rm -f /tmp/jdk25.tar.gz
+
+          cat > /etc/profile.d/jdk25.sh <<'EOF'
+          export JAVA_HOME=/opt/jdk25
+          export PATH="$JAVA_HOME/bin:$PATH"
+          EOF
+
+          export JAVA_HOME=/opt/jdk25
+          export PATH="$JAVA_HOME/bin:$PATH"
+
+          java -version
+
+          # Get latest stable Ghidra
+
+          echo "Finding latest official Ghidra release..."
+
+          RELEASE_JSON=$(curl -fsSL \
+            https://api.github.com/repos/NationalSecurityAgency/ghidra/releases/latest)
+
+          GHIDRA_URL=$(echo "$RELEASE_JSON" | jq -r \
+            '[.assets[] | select(.name | test("^ghidra_.*_PUBLIC_.*\\.zip$"))][0].browser_download_url // empty')
+
+          GHIDRA_TAG=$(echo "$RELEASE_JSON" | jq -r '.tag_name')
+
+          if [[ -z "$GHIDRA_URL" || "$GHIDRA_URL" == "null" ]]; then
+            echo "ERROR: Ghidra release not found."
+            exit 1
+          fi
+
+          echo "Selected release: $GHIDRA_TAG"
+
+          # Download
+
+          curl -fL --retry 3 \
+            "$GHIDRA_URL" \
+            -o /tmp/ghidra.zip
+
+          # Verify ZIP integrity
+
+          unzip -tq /tmp/ghidra.zip
+
+          # Extract
+
+          unzip -q /tmp/ghidra.zip -d /opt
+
+          GHIDRA_DIR=$(find /opt \
+            -maxdepth 1 \
+            -type d \
+            -name 'ghidra_*_PUBLIC*' \
+            | sort -V | tail -n 1)
+
+          if [[ -z "$GHIDRA_DIR" ]]; then
+            echo "ERROR: Ghidra extraction failed."
+            exit 1
+          fi
+
+          ln -s "$GHIDRA_DIR" /opt/ghidra
+
+          rm -f /tmp/ghidra.zip
+
+          # GUI launcher
+
+          cat > /usr/local/bin/ghidra <<'EOF'
+          #!/bin/bash
+          export JAVA_HOME=/opt/jdk25
+          export PATH="$JAVA_HOME/bin:$PATH"
+          exec /opt/ghidra/ghidraRun "$@"
+          EOF
+
+          chmod +x /usr/local/bin/ghidra
+
+          # Desktop shortcut
+
+          mkdir -p /config/Desktop
+
+          cat > /config/Desktop/Ghidra.desktop <<'EOF'
+          [Desktop Entry]
+          Version=1.0
+          Type=Application
+          Name=Ghidra
+          Comment=Reverse Engineering Framework
+          Exec=/usr/local/bin/ghidra
+          Icon=applications-development
+          Terminal=false
+          Categories=Development;Security;
+          EOF
+
+          chmod +x /config/Desktop/Ghidra.desktop
+
+          # Verify installation
+
+          test -x /opt/ghidra/ghidraRun
+          test -x /opt/ghidra/support/analyzeHeadless
+
+          echo "GHIDRA_VERSION=$GHIDRA_TAG" \
+            > /output/ghidra-version.txt
+
+          echo "Ghidra installation successful."
+
+          INSTALL
+
+      # =========================================
+      # 5. Prepare permissions
+      # =========================================
+
+      - name: Prepare Ghidra Workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker exec -u root webtop bash -c '
+            mkdir -p /output/GhidraProjects
+            chown -R abc:abc /output /config
+          '
+
+      # =========================================
+      # 6. Automated Ghidra Analysis
+      # =========================================
+
+      - name: Analyze lib.so
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Starting Ghidra Headless Analysis..."
+
+          docker exec -u abc webtop bash -lc '
+            set -euo pipefail
+
+            export JAVA_HOME=/opt/jdk25
+            export PATH="$JAVA_HOME/bin:$PATH"
+
+            /opt/ghidra/support/analyzeHeadless \
+              /output/GhidraProjects \
+              LibAnalysis \
+              -import /workspace/lib.so \
+              -overwrite
+          ' 2>&1 | tee ghidra-output/analysis.log
+
+          echo "Analysis completed."
+
+      # =========================================
+      # 7. Check Results
+      # =========================================
+
+      - name: Verify Ghidra Results
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! -d ghidra-output/GhidraProjects ]]; then
+            echo "ERROR: Project directory not found."
+            exit 1
+          fi
+
+          echo "Ghidra project files:"
+
+          find ghidra-output/GhidraProjects \
+            -maxdepth 2 \
+            -type f \
+            -printf '%p (%s bytes)\n'
+
+          echo "Analysis log:"
+          tail -n 50 ghidra-output/analysis.log
+
+      # =========================================
+      # 8. Install Cloudflare Quick Tunnel
+      # =========================================
+
+      - name: Install Cloudflare
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          curl -fL --retry 3 \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+            -o /tmp/cloudflared
+
+          sudo install -m 0755 \
+            /tmp/cloudflared \
+            /usr/local/bin/cloudflared
+
+          cloudflared --version
+
+      # =========================================
+      # 9. Launch Free Public Desktop
+      # =========================================
+
+      - name: Launch Cloudflare Quick Tunnel
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          LOG_FILE="$RUNNER_TEMP/cloudflared.log"
+
+          echo "Starting Cloudflare Quick Tunnel..."
+
+          cloudflared tunnel \
+            --url http://127.0.0.1:3000 \
+            --no-autoupdate \
+            > "$LOG_FILE" 2>&1 &
+
+          TUNNEL_PID=$!
+
+          cleanup() {
+            kill "$TUNNEL_PID" 2>/dev/null || true
+          }
+
+          trap cleanup EXIT INT TERM
+
+          TUNNEL_URL=""
+
+          for i in $(seq 1 60); do
+
+            if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then
+              cat "$LOG_FILE"
+              exit 1
+            fi
+
+            TUNNEL_URL=$(grep -Eo \
+              'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
+              "$LOG_FILE" | head -n 1 || true)
+
+            if [[ -n "$TUNNEL_URL" ]]; then
+              break
+            fi
+
+            sleep 2
+          done
+
+          if [[ -z "$TUNNEL_URL" ]]; then
+            echo "ERROR: Tunnel URL not found."
+            cat "$LOG_FILE"
+            exit 1
+          fi
+
+          echo ""
+          echo "========================================"
+          echo "       GHIDRA DESKTOP IS READY"
+          echo "========================================"
+          echo ""
+          echo "Desktop URL:"
+          echo "$TUNNEL_URL"
+          echo ""
+          echo "Ghidra Project:"
+          echo "/output/GhidraProjects/LibAnalysis"
+          echo ""
+          echo "Original ELF:"
+          echo "/workspace/lib.so"
+          echo ""
+          echo "========================================"
+          echo "Keep this workflow running."
+          echo "========================================"
+
+          wait "$TUNNEL_PID"
+
+      # =========================================
+      # 10. Upload Results
+      # =========================================
+
+      - name: Upload Ghidra Analysis
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ghidra-lib-so-analysis
+          path: ghidra-output/
+          if-no-files-found: ignore
+          retention-days: 7
+          compression-level: 6
+
+      # =========================================
+      # 11. Cleanup
+      # =========================================
+
+      - name: Cleanup Docker
+        if: always()
+        shell: bash
+        run: |
+          echo "Cleaning up Docker..."
+
+          docker rm -f webtop 2>/dev/null || true
+
+          echo "Cleanup completed."

@@ -126,7 +126,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          docker exec -u 0 webtop bash -s <<'CONTAINER_SCRIPT'
+          docker exec -i -u 0 webtop bash -s <<'CONTAINER_SCRIPT'
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
 
@@ -222,7 +222,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          docker exec -u abc webtop bash -s <<'CONTAINER_SCRIPT' 2>&1 | tee "$GITHUB_WORKSPACE/ghidra-output/headless-analysis.log"
+          docker exec -i -u abc webtop bash -s <<'CONTAINER_SCRIPT' 2>&1 | tee "$GITHUB_WORKSPACE/ghidra-output/headless-analysis.log"
 
           set -euo pipefail
           export JAVA_HOME=/opt/jdk25

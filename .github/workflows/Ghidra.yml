@@ -72,7 +72,7 @@ jobs:
 
           docker run -d \
             --name webtop \
-            --init \
+            
             --shm-size=2gb \
             --memory=6g \
             --cpus=2 \

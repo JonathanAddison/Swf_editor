@@ -50,8 +50,8 @@ jobs:
                   applicationId = "org.dadash.swfeditor"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 9
-                  versionName = "4.0"
+                  versionCode = 14
+                  versionName = "6.0"
                   multiDexEnabled = true
               }
               compileOptions {
@@ -113,7 +113,6 @@ jobs:
               val cOp = Color.parseColor("#FF7B72")
               val cNum = Color.parseColor("#79C0FF")
               val cStr = Color.parseColor("#A5D6FF")
-              val cName = Color.parseColor("#D2A8FF")
               val cCmt = Color.parseColor("#6E7681")
               val cLbl = Color.parseColor("#3FB950")
               val cKey = Color.parseColor("#FF7B72")
@@ -149,26 +148,6 @@ jobs:
               private val ofsRe = Regex("\\b(ofs[0-9a-fA-F]+|L[0-9]+)\\b")
               private val kwRe = Regex("\\b(public|private|protected|internal|static|final|override|class|interface|function|var|const|return|if|else|for|while|do|switch|case|break|continue|new|import|package|extends|implements|try|catch|finally|throw|this|super|true|false|null|void|int|uint|Number|String|Boolean|Object|Array|Vector)\\b")
 
-              fun isDebugLine(l: String): Boolean {
-                  val t = l.trim()
-                  return t.startsWith("debugfile") || t.startsWith("debugline") || t.startsWith("debug ")
-              }
-
-              fun tidy(src: String, hideDebug: Boolean): String {
-                  val sb = StringBuilder()
-                  for (raw in src.split("\n")) {
-                      val l = raw.trim()
-                      if (hideDebug && isDebugLine(l)) continue
-                      if (l.isEmpty()) { sb.append("\n"); continue }
-                      val head = l.startsWith(";") || l.endsWith(":") || l.startsWith("trait") ||
-                          l.startsWith("end ;") || l.startsWith("method") || l.startsWith("try") ||
-                          l.startsWith("catch") || l.startsWith("}") || l.startsWith("{")
-                      if (!head) sb.append("    ")
-                      sb.append(l).append("\n")
-                  }
-                  return sb.toString().trimEnd('\n')
-              }
-
               fun paint(text: String, as3: Boolean): SpannableStringBuilder {
                   val sp = SpannableStringBuilder(text)
                   var pos = 0
@@ -179,27 +158,23 @@ jobs:
                           sp.setSpan(ForegroundColorSpan(T.cCmt), pos, pos + len, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                       } else if (!as3 && lblRe.matches(t)) {
                           sp.setSpan(ForegroundColorSpan(T.cLbl), pos, pos + len, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                          sp.setSpan(StyleSpan(Typeface.BOLD), pos, pos + len, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                       } else {
                           sp.setSpan(ForegroundColorSpan(T.cTxt), pos, pos + len, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                          if (!as3) {
+                          if (as3) {
+                              for (mr in kwRe.findAll(line)) {
+                                  sp.setSpan(ForegroundColorSpan(T.cKey), pos + mr.range.first, pos + mr.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                                  sp.setSpan(StyleSpan(Typeface.BOLD), pos + mr.range.first, pos + mr.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                              }
+                          } else {
                               var off = 0
                               while (off < len && line[off].isWhitespace()) off++
                               if (off < len) {
                                   var e = off
                                   while (e < len && (line[e].isLetterOrDigit() || line[e] == '_')) e++
-                                  if (e > off) {
-                                      sp.setSpan(ForegroundColorSpan(T.cOp), pos + off, pos + e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                                      sp.setSpan(StyleSpan(Typeface.BOLD), pos + off, pos + e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                                  }
+                                  if (e > off) sp.setSpan(ForegroundColorSpan(T.cOp), pos + off, pos + e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                               }
                               for (mr in ofsRe.findAll(line))
                                   sp.setSpan(ForegroundColorSpan(T.cLbl), pos + mr.range.first, pos + mr.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                          } else {
-                              for (mr in kwRe.findAll(line)) {
-                                  sp.setSpan(ForegroundColorSpan(T.cKey), pos + mr.range.first, pos + mr.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                                  sp.setSpan(StyleSpan(Typeface.BOLD), pos + mr.range.first, pos + mr.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                              }
                           }
                           for (mr in strRe.findAll(line))
                               sp.setSpan(ForegroundColorSpan(T.cStr), pos + mr.range.first, pos + mr.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -210,6 +185,20 @@ jobs:
                   }
                   return sp
               }
+
+              fun tidyPcode(src: String): String {
+                  val sb = StringBuilder()
+                  for (raw in src.split("\n")) {
+                      val l = raw.trim()
+                      if (l.isEmpty()) { sb.append("\n"); continue }
+                      val head = l.startsWith(";") || l.endsWith(":") || l.startsWith("trait") ||
+                          l.startsWith("end ;") || l.startsWith("method") || l.startsWith("try") ||
+                          l.startsWith("catch") || l.startsWith("}") || l.startsWith("{")
+                      if (!head) sb.append("    ")
+                      sb.append(l).append("\n")
+                  }
+                  return sb.toString().trimEnd('\n')
+              }
           }
           '''
 
@@ -218,14 +207,14 @@ jobs:
 
           import java.io.ByteArrayInputStream
           import java.io.ByteArrayOutputStream
+          import java.io.File
           import java.io.InputStream
           import java.io.OutputStream
           import java.io.StringReader
 
           data class Cls(val full: String, val simple: String, val pkg: String, val pack: Any)
           data class Mth(val label: String, val abc: Any, val body: Any, val trait: Any?, val mi: Int, val owner: String)
-          data class Hit(val owner: String, val label: String, val line: Int, val text: String, val m: Mth)
-
+          data class Hit(val owner: String, val label: String, val line: Int, val text: String, val m: Mth?, val file: File?)
           class Node(val name: String, val full: String, val dir: Boolean) {
               val kids = ArrayList<Node>()
               var cls: Cls? = null
@@ -234,26 +223,29 @@ jobs:
           object E {
               var swf: Any? = null
               var name = "file.swf"
-              var orig = ByteArray(0)
+              var appDir: File? = null
               val abcs = ArrayList<Any>()
               val packs = ArrayList<Any>()
               var tree: Node? = null
               val expanded = HashSet<String>()
               val results = ArrayList<Hit>()
               var lastQuery = ""
-              var lastRegex = false
               var searched = false
               val edits = HashMap<String, String>()
+              val as3Edits = HashMap<String, String>()
               val notes = StringBuilder()
+              var as3Root: File? = null
+              val as3Files = ArrayList<File>()
+              var as3Mode = ""
+              var lastCallOk = false
               private var clsList: List<Cls>? = null
               private val pcache = HashMap<String, String>()
 
               fun note(s: String) { notes.append(s).append("\n") }
 
               fun rootCause(t: Throwable): Throwable {
-                  var x = t
-                  var guard = 0
-                  while (x.cause != null && x.cause !== x && guard < 20) { x = x.cause!!; guard++ }
+                  var x = t; var g = 0
+                  while (x.cause != null && x.cause !== x && g < 20) { x = x.cause!!; g++ }
                   return x
               }
 
@@ -267,6 +259,18 @@ jobs:
                   "byte" -> java.lang.Byte::class.java
                   "char" -> java.lang.Character::class.java
                   else -> c
+              }
+
+              private fun prim(c: Class<*>): Any? = when (c.name) {
+                  "boolean" -> false
+                  "int" -> 0
+                  "long" -> 0L
+                  "double" -> 0.0
+                  "float" -> 0f
+                  "short" -> 0.toShort()
+                  "byte" -> 0.toByte()
+                  "char" -> ' '
+                  else -> null
               }
 
               fun m(o: Any, n: String, vararg a: Any?): Any? {
@@ -295,24 +299,48 @@ jobs:
                   return -1
               }
 
-              private fun listField(o: Any): List<*>? {
-                  for (fd in o.javaClass.fields)
-                      if (java.util.List::class.java.isAssignableFrom(fd.type)) {
-                          val v = fd.get(o) as? List<*>
-                          if (v != null) return v
-                      }
+              private fun newDefault(cls: Class<*>): Any? {
+                  for (c in cls.constructors.sortedBy { it.parameterTypes.size }) {
+                      try {
+                          val args = c.parameterTypes.map { p ->
+                              if (p.isPrimitive) prim(p)
+                              else if (p == java.lang.StringBuilder::class.java) StringBuilder()
+                              else null
+                          }.toTypedArray()
+                          c.isAccessible = true
+                          return c.newInstance(*args)
+                      } catch (t: Throwable) { }
+                  }
                   return null
               }
 
-              private fun traitsOf(o: Any): Any? {
-                  for (fd in o.javaClass.fields) if (fd.type.simpleName == "Traits") return fd.get(o)
+              private fun tryCall(cls: Class<*>, inst: Any?, name: String, pool: List<Any?>): Any? {
+                  lastCallOk = false
+                  var last: Throwable? = null
+                  for (mm in cls.methods.filter { it.name == name }) {
+                      val pts = mm.parameterTypes
+                      val args = arrayOfNulls<Any>(pts.size)
+                      for (i in pts.indices) {
+                          val p = pts[i]
+                          val v = pool.firstOrNull { it != null && box(p).isInstance(it) }
+                          args[i] = v ?: if (p.isPrimitive) prim(p) else null
+                      }
+                      try {
+                          mm.isAccessible = true
+                          val r = mm.invoke(inst, *args)
+                          lastCallOk = true
+                          return r
+                      } catch (t: Throwable) { last = t }
+                  }
+                  if (last != null) note("call " + name + ": " + rootCause(last))
                   return null
               }
 
               fun open(bytes: ByteArray, fname: String) {
-                  orig = bytes; name = fname
-                  abcs.clear(); packs.clear(); results.clear(); edits.clear()
-                  expanded.clear(); pcache.clear(); clsList = null
+                  name = fname
+                  abcs.clear(); packs.clear(); results.clear(); edits.clear(); as3Edits.clear()
+                  expanded.clear(); pcache.clear(); as3Files.clear()
+                  as3Root = null; as3Mode = ""; clsList = null
                   searched = false; lastQuery = ""; notes.setLength(0)
                   val c = Class.forName("com.jpexs.decompiler.flash.SWF")
                   val ct = c.getConstructor(InputStream::class.java, java.lang.Boolean.TYPE)
@@ -323,15 +351,14 @@ jobs:
                   val tl = m(s, "getAbcList") as? List<*> ?: emptyList<Any?>()
                   for (t in tl) {
                       if (t == null) continue
-                      try { val a = m(t, "getABC"); if (a != null) abcs.add(a) } catch (t2: Throwable) { note("abc: " + rootCause(t2)) }
+                      try { val a = m(t, "getABC"); if (a != null) abcs.add(a) } catch (t2: Throwable) { }
                   }
                   buildTree()
-                  note("opened " + fname + " v" + num(s, "version") + " classes=" + packs.size + " abc=" + abcs.size)
               }
 
               fun classes(): List<Cls> {
-                  val cached = clsList
-                  if (cached != null) return cached
+                  val c0 = clsList
+                  if (c0 != null) return c0
                   val out = ArrayList<Cls>()
                   for (p in packs) {
                       try {
@@ -350,20 +377,17 @@ jobs:
                   val r = Node("root", "", true)
                   for (c in classes()) {
                       val parts = if (c.pkg.isEmpty()) ArrayList() else ArrayList(c.pkg.split("."))
-                      var cur = r
-                      var acc = ""
+                      var cur = r; var acc = ""
                       for (p in parts) {
                           acc = if (acc.isEmpty()) p else acc + "." + p
                           var nx = cur.kids.firstOrNull { it.dir && it.name == p }
                           if (nx == null) { nx = Node(p, acc, true); cur.kids.add(nx) }
                           cur = nx
                       }
-                      val leaf = Node(c.simple, c.full, false)
-                      leaf.cls = c
+                      val leaf = Node(c.simple, c.full, false); leaf.cls = c
                       cur.kids.add(leaf)
                   }
-                  sortTree(r)
-                  tree = r
+                  sortTree(r); tree = r
               }
 
               private fun sortTree(n: Node) {
@@ -386,39 +410,52 @@ jobs:
                   return out
               }
 
-              private fun collect(abc: Any, cp: Any, traits: Any?, out: ArrayList<Mth>, seen: HashSet<Int>, static: Boolean, owner: String) {
-                  if (traits == null) return
-                  val tl = listField(traits) ?: return
+              private fun traitsOf(o: Any): Any? {
+                  for (fd in o.javaClass.fields) if (fd.type.simpleName == "Traits") return fd.get(o)
+                  return null
+              }
+
+              private fun listField(o: Any): List<*>? {
+                  for (fd in o.javaClass.fields)
+                      if (java.util.List::class.java.isAssignableFrom(fd.type)) {
+                          val v = fd.get(o) as? List<*>
+                          if (v != null) return v
+                      }
+                  return null
+              }
+
+              private fun collect(abc: Any, cp: Any, tr: Any?, out: ArrayList<Mth>, seen: HashSet<Int>, st: Boolean, owner: String) {
+                  if (tr == null) return
+                  val tl = listField(tr) ?: return
                   for (t in tl) {
                       if (t == null) continue
                       val kind = num(t, "kind")
                       if (kind == 0 || kind == 4 || kind == 6) continue
                       val ni = num(t, "name_index", "name")
                       var nm = "?"
-                      if (ni > 0) { try { nm = m(cp, "multinameToString", ni) as? String ?: "?" } catch (t2: Throwable) { } }
+                      if (ni > 0) { try { nm = m(cp, "multinameToString", ni) as? String ?: "?" } catch (e: Throwable) { } }
                       val mi = num(t, "method_info", "methodId", "method_index", "method")
                       if (mi < 0) continue
-                      val b = try { m(abc, "findBody", mi) } catch (t2: Throwable) { null } ?: continue
+                      val b = try { m(abc, "findBody", mi) } catch (e: Throwable) { null } ?: continue
                       if (!seen.add(mi)) continue
                       val pre = when (kind) { 2 -> "get "; 3 -> "set "; else -> "" }
-                      out.add(Mth((if (static) "static " else "") + pre + nm, abc, b, t, mi, owner))
+                      out.add(Mth((if (st) "static " else "") + pre + nm, abc, b, t, mi, owner))
                   }
               }
 
               fun methodsOf(c: Cls): List<Mth> {
-                  val out = ArrayList<Mth>()
-                  val seen = HashSet<Int>()
-                  val abc = try { f(c.pack, "abc") } catch (t: Throwable) { null } ?: return out
-                  val cp = try { f(abc, "constants") } catch (t: Throwable) { null } ?: return out
+                  val out = ArrayList<Mth>(); val seen = HashSet<Int>()
+                  val abc = try { f(c.pack, "abc") } catch (e: Throwable) { null } ?: return out
+                  val cp = try { f(abc, "constants") } catch (e: Throwable) { null } ?: return out
                   try {
                       val b = m(abc, "findBodyInstanceInitializerByClass", c.simple)
                       if (b != null) { val mi = num(b, "method_info"); if (seen.add(mi)) out.add(Mth("<init> constructor", abc, b, null, mi, c.full)) }
-                  } catch (t: Throwable) { }
+                  } catch (e: Throwable) { }
                   try {
                       val b = m(abc, "findBodyClassInitializerByClass", c.simple)
                       if (b != null) { val mi = num(b, "method_info"); if (seen.add(mi)) out.add(Mth("<clinit> static", abc, b, null, mi, c.full)) }
-                  } catch (t: Throwable) { }
-                  val ci = try { m(abc, "findClassByName", c.simple) as? Int ?: -1 } catch (t: Throwable) { -1 }
+                  } catch (e: Throwable) { }
+                  val ci = try { m(abc, "findClassByName", c.simple) as? Int ?: -1 } catch (e: Throwable) { -1 }
                   if (ci >= 0) {
                       val inst = (f(abc, "instance_info") as? List<*>)?.getOrNull(ci)
                       if (inst != null) collect(abc, cp, traitsOf(inst), out, seen, false, c.full)
@@ -428,142 +465,298 @@ jobs:
                   return out
               }
 
+              fun key(mm: Mth): String = System.identityHashCode(mm.abc).toString() + ":" + mm.mi
+
+              fun pcode(mm: Mth): String {
+                  val k = key(mm)
+                  val h = pcache[k]
+                  if (h != null) return h
+                  val code = m(mm.body, "getCode") ?: return ""
+                  val s = m(code, "toASMSource", mm.abc) as? String ?: ""
+                  pcache[k] = s
+                  return s
+              }
+
               fun allMethods(prog: (Int, Int) -> Unit): List<Mth> {
-                  val out = ArrayList<Mth>()
-                  val seen = HashSet<String>()
+                  val out = ArrayList<Mth>(); val seen = HashSet<String>()
                   val cs = classes()
                   for (i in cs.indices) {
                       prog(i, cs.size)
-                      val ms = try { methodsOf(cs[i]) } catch (t: Throwable) { emptyList<Mth>() }
-                      for (mm in ms) if (seen.add(System.identityHashCode(mm.abc).toString() + ":" + mm.mi)) out.add(mm)
+                      val ms = try { methodsOf(cs[i]) } catch (e: Throwable) { emptyList<Mth>() }
+                      for (mm in ms) if (seen.add(key(mm))) out.add(mm)
                   }
                   for (abc in abcs) {
                       val bodies = f(abc, "bodies") as? List<*> ?: continue
                       for (b in bodies) {
                           if (b == null) continue
                           val mi = num(b, "method_info")
-                          if (seen.add(System.identityHashCode(abc).toString() + ":" + mi))
-                              out.add(Mth("body#" + mi, abc, b, null, mi, "(script)"))
+                          val mm = Mth("body#" + mi, abc, b, null, mi, "(script)")
+                          if (seen.add(key(mm))) out.add(mm)
                       }
                   }
                   return out
               }
 
-              fun key(m: Mth): String = System.identityHashCode(m.abc).toString() + ":" + m.mi
-
-              fun pcode(m: Mth): String {
-                  val k = key(m)
-                  val hit = pcache[k]
-                  if (hit != null) return hit
-                  val code = m(m.body, "getCode") ?: return ""
-                  val s = m(code, "toASMSource", m.abc) as? String ?: ""
-                  pcache[k] = s
-                  return s
+              private fun abcIndex(): Any? {
+                  val s = swf ?: return null
+                  for (n in listOf("getLocalAbcIndex", "getAbcIndex")) {
+                      try { val v = m(s, n); if (v != null) return v } catch (t: Throwable) { }
+                  }
+                  return null
               }
 
-              fun as3(pack: Any): String {
-                  val s = swf ?: throw IllegalStateException("no swf")
-                  val ai = try { m(s, "getLocalAbcIndex") } catch (t: Throwable) { null }
-                      ?: m(s, "getAbcIndex") ?: throw IllegalStateException("no AbcIndexing")
-                  val wCls = Class.forName("com.jpexs.decompiler.flash.helpers.StringBuilderTextWriter")
-                  val w = wCls.constructors.minByOrNull { it.parameterTypes.size }!!.newInstance(
-                      *wCls.constructors.minByOrNull { it.parameterTypes.size }!!.parameterTypes.map { def(it) }.toTypedArray())
-                  val cd = Class.forName("com.jpexs.decompiler.flash.abc.types.ConvertData")
-                  val cdv = cd.constructors.minByOrNull { it.parameterTypes.size }!!.newInstance(
-                      *cd.constructors.minByOrNull { it.parameterTypes.size }!!.parameterTypes.map { def(it) }.toTypedArray())
-                  val modeCls = Class.forName("com.jpexs.decompiler.flash.exporters.modes.ScriptExportMode")
-                  val consts = modeCls.enumConstants
-                  var mode: Any? = null
-                  for (c in consts) if (c.toString() == "AS") mode = c
-                  if (mode == null) mode = consts[0]
-                  val mm = pack.javaClass.methods.first { it.name == "toSource" && it.parameterTypes.size == 8 }
-                  mm.invoke(pack, ai, w, ArrayList<Any>(), cdv, mode, false, true, true)
-                  return w.toString()
+              private fun exportMode(): Any? {
+                  return try {
+                      val c = Class.forName("com.jpexs.decompiler.flash.exporters.modes.ScriptExportMode")
+                      val ks = c.enumConstants ?: return null
+                      ks.firstOrNull { it.toString() == "AS" } ?: ks[0]
+                  } catch (t: Throwable) { null }
               }
 
-              private fun def(t: Class<*>): Any? = when (t.name) {
-                  "boolean" -> false
-                  "int" -> 0
-                  "long" -> 0L
-                  "double" -> 0.0
-                  "float" -> 0f
-                  else -> null
+              private fun writer(): Any? {
+                  for (n in listOf("com.jpexs.decompiler.flash.helpers.HighlightedTextWriter",
+                                   "com.jpexs.decompiler.flash.helpers.StringBuilderTextWriter")) {
+                      try {
+                          val c = Class.forName(n)
+                          for (ct in c.constructors.sortedBy { it.parameterTypes.size }) {
+                              try {
+                                  val args = ct.parameterTypes.map { p ->
+                                      when {
+                                          p.isPrimitive -> if (p.name == "int") 4 else prim(p)
+                                          p == java.lang.StringBuilder::class.java -> StringBuilder()
+                                          else -> null
+                                      }
+                                  }.toTypedArray()
+                                  ct.isAccessible = true
+                                  return ct.newInstance(*args)
+                              } catch (t: Throwable) { }
+                          }
+                      } catch (t: Throwable) { }
+                  }
+                  return null
               }
 
-              fun search(q: String, regex: Boolean, scope: List<Mth>, prog: (Int, Int) -> Unit, onHit: (Hit) -> Unit): Int {
-                  val re = if (regex) Regex(q, RegexOption.IGNORE_CASE) else null
+              fun as3Of(c: Cls): String {
+                  val ai = abcIndex()
+                  val mode = exportMode()
+                  val cd = try { newDefault(Class.forName("com.jpexs.decompiler.flash.abc.types.ConvertData")) } catch (t: Throwable) { null }
+                  val w = writer()
+                  if (w != null && mode != null) {
+                      for (mm in c.pack.javaClass.methods.filter { it.name == "toSource" }) {
+                          val pts = mm.parameterTypes
+                          val args = arrayOfNulls<Any>(pts.size)
+                          for (i in pts.indices) {
+                              val p = pts[i]
+                              args[i] = when {
+                                  ai != null && p.isInstance(ai) -> ai
+                                  p.isInstance(w) -> w
+                                  p.isInstance(mode) -> mode
+                                  cd != null && p.isInstance(cd) -> cd
+                                  java.util.List::class.java.isAssignableFrom(p) -> ArrayList<Any>()
+                                  p.isPrimitive -> prim(p)
+                                  else -> null
+                              }
+                          }
+                          try {
+                              mm.isAccessible = true
+                              mm.invoke(c.pack, *args)
+                              val txt = w.toString()
+                              if (txt.isNotBlank()) return txt
+                          } catch (t: Throwable) { note("toSource/" + pts.size + ": " + rootCause(t)) }
+                      }
+                  }
+                  val sb = StringBuilder()
+                  sb.append("// AS3 unavailable, p-code fallback\n\n")
+                  for (mm in methodsOf(c)) {
+                      sb.append("// ==== ").append(mm.label).append(" ====\n")
+                      sb.append(Fmt.tidyPcode(pcode(mm))).append("\n\n")
+                  }
+                  return sb.toString()
+              }
+
+              fun exportAllAs3(prog: (String) -> Unit): Int {
+                  as3Files.clear(); as3Edits.clear()
+                  val base = File(appDir ?: File("/data/local/tmp"), "as3_" + name.removeSuffix(".swf"))
+                  if (base.exists()) base.deleteRecursively()
+                  base.mkdirs()
+                  as3Root = base
+                  val s = swf ?: return 0
+                  val mode = exportMode()
+                  var used = ""
+                  try {
+                      val expCls = Class.forName("com.jpexs.decompiler.flash.exporters.ScriptExporter")
+                      val exp = newDefault(expCls)
+                      val setCls = Class.forName("com.jpexs.decompiler.flash.exporters.settings.ScriptExportSettings")
+                      val settings = newDefault(setCls)
+                      prog("ScriptExporter...")
+                      tryCall(expCls, exp, "exportScripts", listOf(s, base.absolutePath, base, settings, mode, null))
+                      val n = base.walkTopDown().filter { it.isFile && it.name.endsWith(".as") }.count()
+                      if (n > 0) used = "ScriptExporter"
+                  } catch (t: Throwable) { note("ScriptExporter: " + rootCause(t)) }
+
+                  if (used.isEmpty()) {
+                      val cs = classes()
+                      var ok = 0
+                      for (i in cs.indices) {
+                          prog("AS3 " + (i + 1) + "/" + cs.size)
+                          val c = cs[i]
+                          try {
+                              val txt = as3Of(c)
+                              if (txt.isNotBlank() && !txt.startsWith("// AS3 unavailable")) {
+                                  val dir = File(base, "scripts/" + c.pkg.replace('.', '/'))
+                                  dir.mkdirs()
+                                  File(dir, c.simple + ".as").writeText(txt)
+                                  ok++
+                              }
+                          } catch (t: Throwable) { }
+                      }
+                      if (ok > 0) used = "toSource"
+                  }
+                  base.walkTopDown().filter { it.isFile && it.name.endsWith(".as") }.forEach { as3Files.add(it) }
+                  as3Files.sortBy { it.name.lowercase() }
+                  as3Mode = used
+                  note("export mode: " + (if (used.isEmpty()) "FAILED" else used))
+                  return as3Files.size
+              }
+
+              fun relName(fle: File): String {
+                  val r = as3Root ?: return fle.name
+                  return fle.absolutePath.removePrefix(r.absolutePath + "/")
+              }
+
+              fun readFile(fle: File): String = as3Edits[fle.absolutePath] ?: fle.readText()
+
+              fun searchAs3(q: String, max: Int, prog: (Int, Int) -> Unit, onHit: (Hit) -> Unit): Int {
                   val needle = q.lowercase()
                   var n = 0
-                  for (i in scope.indices) {
-                      prog(i, scope.size)
-                      val mm = scope[i]
-                      val txt = try { pcode(mm) } catch (t: Throwable) { "" }
-                      if (txt.isEmpty()) continue
-                      if (re == null && !txt.lowercase().contains(needle)) continue
-                      val lines = txt.split("\n")
+                  for (i in as3Files.indices) {
+                      prog(i, as3Files.size)
+                      if (n >= max) break
+                      val fle = as3Files[i]
+                      val lines = try { readFile(fle).split("\n") } catch (t: Throwable) { continue }
                       for (li in lines.indices) {
-                          val ok = if (re != null) re.containsMatchIn(lines[li]) else lines[li].lowercase().contains(needle)
-                          if (ok) { n++; onHit(Hit(mm.owner, mm.label, li + 1, lines[li].trim(), mm)) }
+                          if (lines[li].lowercase().contains(needle)) {
+                              n++
+                              onHit(Hit(relName(fle), "", li + 1, lines[li].trim(), null, fle))
+                              if (n >= max) break
+                          }
                       }
                   }
                   return n
               }
 
-              fun applyPcode(m: Mth, text: String) {
-                  val abc = m.abc
-                  val miObj = (f(abc, "method_info") as List<*>)[m.mi] ?: throw IllegalStateException("no method_info")
+              fun searchPcode(q: String, max: Int, scope: List<Mth>, prog: (Int, Int) -> Unit, onHit: (Hit) -> Unit): Int {
+                  val needle = q.lowercase()
+                  var n = 0
+                  for (i in scope.indices) {
+                      if (n >= max) break
+                      prog(i, scope.size)
+                      val mm = scope[i]
+                      val txt = try { pcode(mm) } catch (t: Throwable) { "" }
+                      if (txt.isEmpty() || !txt.lowercase().contains(needle)) continue
+                      val lines = txt.split("\n")
+                      for (li in lines.indices) {
+                          if (lines[li].lowercase().contains(needle)) {
+                              n++
+                              onHit(Hit(mm.owner, mm.label, li + 1, lines[li].trim(), mm, null))
+                              if (n >= max) break
+                          }
+                      }
+                  }
+                  return n
+              }
+
+              fun applyPcode(mm: Mth, text: String) {
+                  val abc = mm.abc
+                  val miObj = (f(abc, "method_info") as? List<*>)?.getOrNull(mm.mi)
+                      ?: throw IllegalStateException("method_info missing")
                   val pc = Class.forName("com.jpexs.decompiler.flash.abc.avm2.parser.pcode.ASM3Parser")
-                  val mm = pc.methods.first { it.name == "parse" && it.parameterTypes.size == 5 }
-                  val code = mm.invoke(null, abc, StringReader(text), m.trait, m.body, miObj)
+                  val mm2 = pc.methods.first { it.name == "parse" && it.parameterTypes.size == 5 }
+                  val code = mm2.invoke(null, abc, StringReader(text), mm.trait, mm.body, miObj)
                       ?: throw IllegalStateException("parser returned null")
-                  m(m.body, "setCode", code)
-                  try { m(m.body, "setModified") } catch (t: Throwable) { }
-                  try { m(m.body, "autoFillMaxRegs", abc) } catch (t: Throwable) { }
+                  m(mm.body, "setCode", code)
+                  try { m(mm.body, "setModified") } catch (t: Throwable) { }
                   val tag = try { f(abc, "parentTag") } catch (t: Throwable) { null }
-                  if (tag != null) try { m(tag, "setModified", true) } catch (t: Throwable) { note("tag.setModified: " + rootCause(t).message) }
-                  try {
-                      val tags = m(abc, "getAbcTags") as? List<*>
-                      if (tags != null) for (t in tags) if (t != null) try { m(t, "setModified", true) } catch (t2: Throwable) { }
-                  } catch (t: Throwable) { }
+                  if (tag != null) try { m(tag, "setModified", true) } catch (t: Throwable) { }
                   try { m(swf!!, "setModified", true) } catch (t: Throwable) { }
-                  pcache.remove(key(m))
-                  edits[key(m)] = text
-                  note("applied " + m.owner + " :: " + m.label)
+                  pcache.remove(key(mm))
+                  edits[key(mm)] = text
               }
 
-              fun buildSaved(): ByteArray {
-                  val s = swf ?: throw IllegalStateException("no file open")
-                  val cands = ArrayList<Pair<String, ByteArray>>()
-                  fun tryIt(label: String, block: () -> ByteArray) {
-                      try {
-                          val b = block()
-                          if (b.size > 8) cands.add(Pair(label, b))
-                      } catch (t: Throwable) { note("save[$label] " + rootCause(t).message) }
-                  }
-                  tryIt("1arg") { val o = ByteArrayOutputStream(); m(s, "saveTo", o); o.toByteArray() }
-                  tryIt("3arg-ff") { val o = ByteArrayOutputStream(); m(s, "saveTo", o, false, false); o.toByteArray() }
-                  tryIt("3arg-tf") { val o = ByteArrayOutputStream(); m(s, "saveTo", o, true, false); o.toByteArray() }
-                  tryIt("3arg-ft") { val o = ByteArrayOutputStream(); m(s, "saveTo", o, false, true); o.toByteArray() }
-                  if (cands.isEmpty()) throw IllegalStateException("all save attempts failed:\n" + notes.toString())
-                  for (c in cands) {
-                      if (c.second.contentEquals(orig)) { note("save[${c.first}] identical to original"); continue }
-                      try {
-                          val cc = Class.forName("com.jpexs.decompiler.flash.SWF")
-                          val ct = cc.getConstructor(InputStream::class.java, java.lang.Boolean.TYPE)
-                          val chk = ct.newInstance(ByteArrayInputStream(c.second), true)
-                          val np = (m(chk, "getAS3Packs") as? List<*>)?.size ?: 0
-                          if (np > 0) { note("save OK via " + c.first + " size=" + c.second.size + " classes=" + np); return c.second }
-                          note("save[${c.first}] reparse gave 0 classes")
-                      } catch (t: Throwable) { note("save[${c.first}] reparse failed: " + rootCause(t).message) }
-                  }
-                  throw IllegalStateException("edited file could not be produced.\n" + notes.toString())
+              fun saveBytes(): ByteArray {
+                  val o = ByteArrayOutputStream()
+                  m(swf!!, "saveTo", o)
+                  return o.toByteArray()
               }
 
-              fun write(out: OutputStream): Int {
-                  val b = buildSaved()
-                  out.write(b)
-                  return b.size
+              private fun makeReplacer(): Any? {
+                  for (cn in listOf("com.jpexs.decompiler.flash.importers.As3ScriptReplacerFactory",
+                                    "com.jpexs.decompiler.flash.importers.as3.As3ScriptReplacerFactory")) {
+                      try {
+                          val c = Class.forName(cn)
+                          for (mm in c.methods.filter { java.lang.reflect.Modifier.isStatic(it.modifiers) && it.parameterTypes.isEmpty() }) {
+                              try { mm.isAccessible = true; val v = mm.invoke(null); if (v != null) { note("replacer via " + cn + "." + mm.name); return v } }
+                              catch (t: Throwable) { }
+                          }
+                      } catch (t: Throwable) { }
+                  }
+                  for (cn in listOf("com.jpexs.decompiler.flash.importers.as3.FFDecAs3ScriptReplacer",
+                                    "com.jpexs.decompiler.flash.importers.as3local.As3LocalScriptReplacer")) {
+                      try {
+                          val c = Class.forName(cn)
+                          val v = newDefault(c)
+                          if (v != null) { note("replacer new " + cn); return v }
+                      } catch (t: Throwable) { }
+                  }
+                  note("no AS3 replacer found")
+                  return null
               }
+
+              fun importAs3(prog: (String) -> Unit): Boolean {
+                  val base = as3Root ?: throw IllegalStateException("decompile first")
+                  for ((p, txt) in as3Edits) { File(p).writeText(txt); note("staged " + File(p).name) }
+                  if (as3Edits.isEmpty()) throw IllegalStateException("no AS3 edits applied")
+                  val before = try { saveBytes() } catch (t: Throwable) { ByteArray(0) }
+                  val repl = makeReplacer() ?: return false
+                  val s = swf ?: return false
+                  val swfs = listOf(s)
+                  val scriptsDir = File(base, "scripts")
+                  var ok = false
+                  for (cn in listOf("com.jpexs.decompiler.flash.importers.AS3ScriptImporter",
+                                    "com.jpexs.decompiler.flash.importers.as3.AS3ScriptImporter")) {
+                      val cls = try { Class.forName(cn) } catch (t: Throwable) { continue }
+                      val inst = newDefault(cls)
+                      val pools = listOf(
+                          listOf(repl, base.absolutePath, packs, swfs),
+                          listOf(repl, base, packs, swfs),
+                          listOf(repl, scriptsDir.absolutePath, packs, swfs),
+                          listOf(repl, scriptsDir, packs, swfs),
+                          listOf(repl, base.absolutePath, swfs, packs),
+                          listOf(base.absolutePath, repl, packs, swfs)
+                      )
+                      for (pool in pools) {
+                          prog("importScripts...")
+                          tryCall(cls, inst, "importScripts", pool)
+                          if (lastCallOk) { ok = true; break }
+                      }
+                      if (ok) break
+                  }
+                  if (!ok) { note("importScripts: no signature matched"); return false }
+                  for (abc in abcs) {
+                      val tag = try { f(abc, "parentTag") } catch (t: Throwable) { null }
+                      if (tag != null) try { m(tag, "setModified", true) } catch (t: Throwable) { }
+                  }
+                  try { m(s, "setModified", true) } catch (t: Throwable) { }
+                  val after = try { saveBytes() } catch (t: Throwable) { ByteArray(0) }
+                  if (before.isNotEmpty() && after.contentEquals(before)) {
+                      note("WARNING: import ran but SWF bytes unchanged")
+                      return false
+                  }
+                  note("AS3 import OK, delta=" + (after.size - before.size))
+                  return true
+              }
+
+              fun save(out: OutputStream) { m(swf!!, "saveTo", out) }
           }
           '''
 
@@ -587,7 +780,6 @@ jobs:
           import android.view.ViewGroup
           import android.widget.BaseAdapter
           import android.widget.Button
-          import android.widget.CheckBox
           import android.widget.EditText
           import android.widget.FrameLayout
           import android.widget.LinearLayout
@@ -599,50 +791,46 @@ jobs:
 
           class MainActivity : Activity() {
               private lateinit var content: FrameLayout
+              private lateinit var nav: LinearLayout
               private lateinit var title: TextView
               private lateinit var sub: TextView
               private val stack = ArrayList<() -> Unit>()
-              private var scopeAll: List<Mth>? = null
-              private var logFile: File? = null
+              private var pscope: List<Mth>? = null
+
+              private var ed: EditText? = null
+              private var hitLbl: TextView? = null
+              private val hits = ArrayList<IntRange>()
+              private var hitAt = -1
+              private var curM: Mth? = null
+              private var curFile: File? = null
+              private var curAs3 = false
 
               private fun say(s: String) { runOnUiThread { sub.text = s } }
               private fun toast(s: String) { runOnUiThread { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() } }
-              private fun err(where: String, t: Throwable) {
-                  val rc = E.rootCause(t)
-                  val msg = where + "\n" + rc.javaClass.name + ": " + rc.message + "\n\n" + Log.getStackTraceString(rc)
-                  E.note(msg)
-                  try { logFile?.appendText(msg + "\n\n") } catch (t2: Throwable) { }
-                  runOnUiThread { showError(msg) }
-              }
               private fun bg(f: () -> Unit) {
-                  Thread { try { f() } catch (t: Throwable) { err("background", t) } }.start()
+                  Thread { try { f() } catch (t: Throwable) {
+                      val rc = E.rootCause(t)
+                      say("ERR " + rc.message)
+                      runOnUiThread { showText("ERROR", rc.javaClass.name + ": " + rc.message + "\n\n" + Log.getStackTraceString(rc), false, null, null) }
+                  } }.start()
               }
 
-              private fun push(screen: () -> Unit) { stack.add(screen); content.removeAllViews(); screen() }
-              private fun replaceTop(screen: () -> Unit) {
-                  if (stack.isNotEmpty()) stack.removeAt(stack.size - 1)
-                  push(screen)
-              }
+              private fun push(s: () -> Unit) { stack.add(s); content.removeAllViews(); s() }
               override fun onBackPressed() {
                   if (stack.size > 1) {
                       stack.removeAt(stack.size - 1)
                       content.removeAllViews()
                       stack[stack.size - 1]()
-                  } else {
-                      AlertDialog.Builder(this).setTitle("Exit?")
-                          .setPositiveButton("Yes") { _, _ -> finish() }
-                          .setNegativeButton("No", null).show()
-                  }
+                  } else AlertDialog.Builder(this).setTitle("Exit?")
+                      .setPositiveButton("Yes") { _, _ -> finish() }
+                      .setNegativeButton("No", null).show()
               }
 
               override fun onCreate(b: Bundle?) {
                   super.onCreate(b)
                   window.statusBarColor = T.bg
                   window.navigationBarColor = T.bg
-                  try { logFile = File(getExternalFilesDir(null), "log.txt"); logFile?.writeText("") } catch (t: Throwable) { }
-                  Thread.setDefaultUncaughtExceptionHandler { th, t ->
-                      try { logFile?.appendText("UNCAUGHT " + th.name + "\n" + Log.getStackTraceString(t)) } catch (t2: Throwable) { }
-                  }
+                  E.appDir = getExternalFilesDir(null) ?: filesDir
                   val root = LinearLayout(this)
                   root.orientation = LinearLayout.VERTICAL
                   root.setBackgroundColor(T.bg)
@@ -657,35 +845,119 @@ jobs:
                   root.addView(bar)
                   content = FrameLayout(this)
                   root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
+                  nav = LinearLayout(this)
+                  nav.orientation = LinearLayout.HORIZONTAL
+                  nav.setBackgroundColor(T.surface)
+                  nav.setPadding(dp(6), dp(6), dp(6), dp(8))
+                  val labels = listOf("Open", "AS3", "Tree", "Search", "Save")
+                  for (i in labels.indices) {
+                      val v = TextView(this)
+                      v.text = labels[i]; v.gravity = Gravity.CENTER; v.textSize = 12f
+                      v.setPadding(dp(2), dp(9), dp(2), dp(9))
+                      v.setOnClickListener { onTab(i) }
+                      nav.addView(v, LinearLayout.LayoutParams(0, -2, 1f))
+                  }
+                  root.addView(nav)
                   setContentView(root)
-                  push { home() }
+                  mark(-1); push { home() }
               }
 
-              private fun btn(text: String, color: Int, f: () -> Unit): Button {
+              private fun mark(i: Int) {
+                  for (k in 0 until nav.childCount) {
+                      val v = nav.getChildAt(k) as TextView
+                      if (k == i) { v.background = round(T.accent, dp(10).toFloat()); v.setTextColor(Color.WHITE) }
+                      else { v.background = round(T.surface, dp(10).toFloat()); v.setTextColor(T.txt2) }
+                  }
+              }
+
+              private fun onTab(i: Int) {
+                  when (i) {
+                      0 -> pick()
+                      1 -> { mark(1); push { as3Screen() } }
+                      2 -> { mark(2); push { treeScreen() } }
+                      3 -> { mark(3); push { searchScreen() } }
+                      4 -> doSave()
+                  }
+              }
+
+              private fun pick() {
+                  val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                  i.addCategory(Intent.CATEGORY_OPENABLE); i.type = "*/*"
+                  startActivityForResult(i, 1)
+              }
+
+              private fun doSave() {
+                  if (E.swf == null) { toast("open a file first"); return }
+                  if (E.as3Edits.isNotEmpty()) {
+                      bg {
+                          say("importing AS3...")
+                          val ok = E.importAs3 { s -> say(s) }
+                          if (!ok) {
+                              runOnUiThread { showText("IMPORT FAILED", E.notes.toString(), false, null, null) }
+                              say("AS3 import failed - see log")
+                              return@bg
+                          }
+                          say("AS3 imported - choose output")
+                          runOnUiThread { pickOut() }
+                      }
+                  } else pickOut()
+              }
+
+              private fun pickOut() {
+                  val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                  i.addCategory(Intent.CATEGORY_OPENABLE); i.type = "*/*"
+                  i.putExtra(Intent.EXTRA_TITLE, E.name.removeSuffix(".swf") + "-mod.swf")
+                  startActivityForResult(i, 2)
+              }
+
+              override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+                  super.onActivityResult(req, res, data)
+                  if (res != RESULT_OK) return
+                  val uri = data?.data ?: return
+                  if (req == 1) bg {
+                      say("reading...")
+                      val ins = contentResolver.openInputStream(uri) ?: throw IllegalStateException("cannot open")
+                      val bytes = ins.use { it.readBytes() }
+                      val nm = uri.lastPathSegment?.substringAfterLast('/') ?: "game.swf"
+                      E.open(bytes, nm)
+                      runOnUiThread { title.text = E.name; stack.clear(); mark(1); push { as3Screen() } }
+                      say(E.classes().size.toString() + " classes | press Decompile")
+                  }
+                  if (req == 2) bg {
+                      say("saving...")
+                      val os = contentResolver.openOutputStream(uri) ?: throw IllegalStateException("cannot write")
+                      os.use { E.save(it) }
+                      say("saved"); toast("saved")
+                  }
+              }
+
+              private fun btn(t: String, c: Int, f: () -> Unit): Button {
                   val b = Button(this)
-                  b.text = text; b.textSize = 11f; b.setAllCaps(false); b.setTextColor(Color.WHITE)
-                  b.background = round(color, dp(10).toFloat())
+                  b.text = t; b.textSize = 11f; b.setAllCaps(false); b.setTextColor(Color.WHITE)
+                  b.background = round(c, dp(10).toFloat())
                   b.setPadding(dp(12), dp(6), dp(12), dp(6))
                   b.minWidth = 0; b.minHeight = 0
                   b.setOnClickListener { f() }
                   return b
               }
-              private fun input(hint: String): EditText {
+
+              private fun input(h: String): EditText {
                   val e = EditText(this)
-                  e.hint = hint; e.setHintTextColor(T.txt3); e.setTextColor(T.txt)
+                  e.hint = h; e.setHintTextColor(T.txt3); e.setTextColor(T.txt)
                   e.textSize = 13f; e.setSingleLine(true)
                   e.setPadding(dp(12), dp(9), dp(12), dp(9))
                   e.background = round(T.card, dp(10).toFloat())
                   return e
               }
-              private fun rows(items: List<Pair<String, String>>, mono: Boolean, click: (Int) -> Unit): ListView {
+
+              private fun list(rows: List<Pair<String, String>>, mono: Boolean, click: (Int) -> Unit): ListView {
                   val lv = ListView(this)
                   lv.divider = ColorDrawable(T.bg); lv.dividerHeight = dp(4)
                   lv.setBackgroundColor(T.bg)
                   lv.setPadding(dp(8), dp(6), dp(8), dp(6)); lv.clipToPadding = false
                   lv.adapter = object : BaseAdapter() {
-                      override fun getCount(): Int = items.size
-                      override fun getItem(p: Int): Any = items[p]
+                      override fun getCount(): Int = rows.size
+                      override fun getItem(p: Int): Any = rows[p]
                       override fun getItemId(p: Int): Long = p.toLong()
                       override fun getView(p: Int, cv: View?, parent: ViewGroup?): View {
                           val box = (cv as? LinearLayout) ?: LinearLayout(this@MainActivity)
@@ -694,10 +966,10 @@ jobs:
                           box.setPadding(dp(12), dp(8), dp(12), dp(8))
                           box.background = round(T.card, dp(8).toFloat())
                           val a = TextView(this@MainActivity)
-                          a.text = items[p].first; a.setTextColor(T.accent); a.textSize = 11f
+                          a.text = rows[p].first; a.setTextColor(T.accent); a.textSize = 12f
                           a.setTypeface(null, Typeface.BOLD)
                           val b2 = TextView(this@MainActivity)
-                          b2.text = items[p].second
+                          b2.text = rows[p].second
                           b2.setTextColor(if (mono) T.cStr else T.txt2); b2.textSize = 11f
                           if (mono) b2.typeface = Typeface.MONOSPACE
                           b2.maxLines = 4
@@ -709,22 +981,6 @@ jobs:
                   return lv
               }
 
-              private fun showError(msg: String) {
-                  content.removeAllViews()
-                  val l = LinearLayout(this); l.orientation = LinearLayout.VERTICAL
-                  val bar = LinearLayout(this); bar.setPadding(dp(10), dp(8), dp(10), dp(8))
-                  bar.addView(btn("Back", T.card) { onBackPressed() })
-                  l.addView(bar)
-                  val tv = TextView(this)
-                  tv.text = msg; tv.setTextColor(T.err); tv.textSize = 10f
-                  tv.typeface = Typeface.MONOSPACE; tv.setTextIsSelectable(true)
-                  tv.setPadding(dp(12), dp(8), dp(12), dp(12))
-                  val sc = android.widget.ScrollView(this); sc.addView(tv)
-                  l.addView(sc, LinearLayout.LayoutParams(-1, 0, 1f))
-                  content.addView(l)
-                  say("error - see log.txt")
-              }
-
               private fun home() {
                   title.text = "SWF Editor"
                   val l = LinearLayout(this); l.orientation = LinearLayout.VERTICAL
@@ -732,82 +988,115 @@ jobs:
                   val a = TextView(this); a.text = "SWF Editor"; a.setTextColor(T.txt)
                   a.textSize = 26f; a.gravity = Gravity.CENTER; a.setTypeface(null, Typeface.BOLD)
                   val b2 = TextView(this)
-                  b2.text = "tree | AS3 + p-code | regex search | verified save"
-                  b2.setTextColor(T.txt3); b2.textSize = 11f; b2.gravity = Gravity.CENTER
+                  b2.text = "editable AS3, same engine as FFDec CLI"
+                  b2.setTextColor(T.txt3); b2.textSize = 12f; b2.gravity = Gravity.CENTER
                   b2.setPadding(0, dp(6), 0, dp(20))
                   l.addView(a); l.addView(b2)
-                  l.addView(btn("Open SWF", T.accent) {
-                      val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
-                      i.addCategory(Intent.CATEGORY_OPENABLE); i.type = "*/*"
-                      startActivityForResult(i, 1)
-                  })
+                  l.addView(btn("Open SWF", T.accent) { pick() })
                   content.addView(l)
-                  say("log: " + (logFile?.absolutePath ?: "-"))
               }
 
-              override fun onActivityResult(req: Int, res: Int, data: Intent?) {
-                  super.onActivityResult(req, res, data)
-                  if (res != RESULT_OK) return
-                  val uri = data?.data ?: return
-                  if (req == 1) bg {
-                      say("reading...")
-                      val ins = contentResolver.openInputStream(uri) ?: throw IllegalStateException("cannot open stream")
-                      val bytes = ins.use { it.readBytes() }
-                      val nm = uri.lastPathSegment?.substringAfterLast('/') ?: "game.swf"
-                      say("parsing " + bytes.size + " bytes...")
-                      E.open(bytes, nm)
-                      runOnUiThread { title.text = E.name; replaceTop { treeScreen() } }
-                      say("classes " + E.classes().size + " | abc " + E.abcs.size)
-                  }
-                  if (req == 2) bg {
-                      say("building saved file...")
-                      val os = contentResolver.openOutputStream(uri) ?: throw IllegalStateException("cannot write")
-                      val n = os.use { E.write(it) }
-                      say("saved " + n + " bytes (verified different)")
-                      toast("saved OK")
-                  }
-              }
-
-              private fun treeScreen() {
-                  title.text = E.name
+              private fun as3Screen() {
+                  if (E.swf == null) { home(); return }
                   val l = LinearLayout(this); l.orientation = LinearLayout.VERTICAL
-                  val bar = LinearLayout(this); bar.orientation = LinearLayout.HORIZONTAL
-                  bar.setPadding(dp(8), dp(8), dp(8), dp(4))
-                  bar.addView(btn("Search", T.accent) { push { searchScreen() } })
-                  bar.addView(btn("Strings", T.card) { push { stringScreen() } })
-                  bar.addView(btn("Save", T.ok) { savePick() })
-                  bar.addView(btn("Log", T.card) { showError(E.notes.toString()) })
+                  val bar = LinearLayout(this); bar.setPadding(dp(8), dp(8), dp(8), dp(4))
+                  bar.addView(btn("Decompile all", T.ok) { doExport() })
+                  bar.addView(btn("Log", T.card) { showText("LOG", E.notes.toString(), false, null, null) })
                   l.addView(bar)
-                  val fq = input("filter classes...")
-                  val lp = LinearLayout.LayoutParams(-1, -2); lp.setMargins(dp(10), dp(2), dp(10), dp(6))
+                  val st = TextView(this)
+                  st.setTextColor(T.folder); st.textSize = 11f
+                  st.setPadding(dp(14), 0, dp(14), dp(6))
+                  st.text = if (E.as3Files.isEmpty()) "press Decompile all"
+                            else (E.as3Files.size.toString() + " files | " + E.as3Mode + " | edits " + E.as3Edits.size)
+                  l.addView(st)
+                  val fq = input("filter files...")
+                  val lp = LinearLayout.LayoutParams(-1, -2); lp.setMargins(dp(10), 0, dp(10), dp(6))
                   l.addView(fq, lp)
                   val holder = FrameLayout(this)
                   l.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
                   content.addView(l)
+                  fun render() {
+                      val q = fq.text.toString().lowercase()
+                      val sel = E.as3Files.filter { E.relName(it).lowercase().contains(q) }
+                      holder.removeAllViews()
+                      holder.addView(list(sel.map {
+                          val mark2 = if (E.as3Edits.containsKey(it.absolutePath)) " *edited*" else ""
+                          Pair(it.name + mark2, E.relName(it))
+                      }, false) { i ->
+                          val fle = sel[i]
+                          bg {
+                              val txt = E.readFile(fle)
+                              runOnUiThread { push { showText(E.relName(fle), txt, true, null, fle) } }
+                          }
+                      })
+                  }
+                  render()
+                  fq.addTextChangedListener(object : TextWatcher {
+                      override fun afterTextChanged(s: Editable?) { render() }
+                      override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                      override fun onTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                  })
+              }
 
+              private fun doExport() {
+                  bg {
+                      val n = E.exportAllAs3 { s -> say(s) }
+                      runOnUiThread {
+                          stack.clear(); mark(1); push { as3Screen() }
+                          if (n == 0) showText("AS3 FAILED", E.notes.toString(), false, null, null)
+                      }
+                      say(if (n > 0) ("AS3 ready: " + n + " files") else "AS3 failed - see Log")
+                  }
+              }
+
+              private fun treeScreen() {
+                  if (E.swf == null) { home(); return }
+                  val l = LinearLayout(this); l.orientation = LinearLayout.VERTICAL
+                  val fq = input("filter classes...")
+                  val lp = LinearLayout.LayoutParams(-1, -2); lp.setMargins(dp(10), dp(8), dp(10), dp(6))
+                  l.addView(fq, lp)
+                  val holder = FrameLayout(this)
+                  l.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
+                  content.addView(l)
                   fun render() {
                       holder.removeAllViews()
                       val q = fq.text.toString().lowercase()
                       if (q.isNotEmpty()) {
                           val sel = E.classes().filter { it.full.lowercase().contains(q) }
-                          holder.addView(rows(sel.map { Pair(it.simple, it.pkg) }, false) { i ->
-                              val c = sel[i]; push { methodScreen(c) }
+                          holder.addView(list(sel.map { Pair(it.simple, it.pkg) }, false) { i ->
+                              val c = sel[i]
+                              val fle = E.as3Files.firstOrNull { it.name == c.simple + ".as" }
+                              if (fle != null) bg {
+                                  val txt = E.readFile(fle)
+                                  runOnUiThread { push { showText(c.full, txt, true, null, fle) } }
+                              } else bg {
+                                  val txt = E.as3Of(c)
+                                  runOnUiThread { push { showText(c.full, txt, true, null, null) } }
+                              }
                           })
-                          say(sel.size.toString() + " matches")
                       } else {
                           val flat = E.flatten()
-                          holder.addView(rows(flat.map { p ->
+                          holder.addView(list(flat.map { p ->
                               val ind = "   ".repeat(p.second)
                               if (p.first.dir) Pair(ind + (if (E.expanded.contains(p.first.full)) "[-] " else "[+] ") + p.first.name, "")
                               else Pair(ind + "    " + p.first.name, p.first.cls?.pkg ?: "")
                           }, false) { i ->
-                              val n = flat[i].first
-                              if (n.dir) {
-                                  if (E.expanded.contains(n.full)) E.expanded.remove(n.full) else E.expanded.add(n.full)
+                              val nd = flat[i].first
+                              if (nd.dir) {
+                                  if (E.expanded.contains(nd.full)) E.expanded.remove(nd.full) else E.expanded.add(nd.full)
                                   render()
-                              } else { val c = n.cls; if (c != null) push { methodScreen(c) } }
+                              } else {
+                                  val c = nd.cls ?: return@list
+                                  val fle = E.as3Files.firstOrNull { it.name == c.simple + ".as" }
+                                  if (fle != null) bg {
+                                      val txt = E.readFile(fle)
+                                      runOnUiThread { push { showText(c.full, txt, true, null, fle) } }
+                                  } else bg {
+                                      val txt = E.as3Of(c)
+                                      runOnUiThread { push { showText(c.full, txt, true, null, null) } }
+                                  }
+                              }
                           })
-                          say(E.classes().size.toString() + " classes")
                       }
                   }
                   render()
@@ -818,67 +1107,11 @@ jobs:
                   })
               }
 
-              private fun methodScreen(c: Cls) {
-                  title.text = c.simple
-                  val l = LinearLayout(this); l.orientation = LinearLayout.VERTICAL
-                  val bar = LinearLayout(this); bar.setPadding(dp(8), dp(8), dp(8), dp(4))
-                  bar.addView(btn("Back", T.card) { onBackPressed() })
-                  bar.addView(btn("AS3 view", T.accent) { push { as3Screen(c) } })
-                  l.addView(bar)
-                  val h = TextView(this); h.text = c.full; h.setTextColor(T.folder); h.textSize = 12f
-                  h.setPadding(dp(14), dp(2), dp(14), dp(6))
-                  l.addView(h)
-                  val holder = FrameLayout(this)
-                  l.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
-                  content.addView(l)
-                  say("loading methods...")
-                  bg {
-                      val ms = E.methodsOf(c)
-                      runOnUiThread {
-                          holder.addView(rows(ms.map { Pair(it.label, "method #" + it.mi) }, false) { i ->
-                              push { editor(ms[i], 0, "") }
-                          })
-                          say(ms.size.toString() + " methods")
-                      }
-                  }
-              }
-
-              private fun as3Screen(c: Cls) {
-                  title.text = c.simple + " [AS3]"
-                  val l = LinearLayout(this); l.orientation = LinearLayout.VERTICAL
-                  val bar = LinearLayout(this); bar.setPadding(dp(8), dp(8), dp(8), dp(4))
-                  bar.addView(btn("Back", T.card) { onBackPressed() })
-                  bar.addView(btn("P-code edit", T.accent) { onBackPressed() })
-                  l.addView(bar)
-                  val tv = TextView(this)
-                  tv.typeface = Typeface.MONOSPACE; tv.textSize = 11f
-                  tv.setTextColor(T.cTxt); tv.setTextIsSelectable(true)
-                  tv.setPadding(dp(12), dp(8), dp(12), dp(12))
-                  val sc = android.widget.ScrollView(this); sc.addView(tv)
-                  l.addView(sc, LinearLayout.LayoutParams(-1, 0, 1f))
-                  content.addView(l)
-                  say("decompiling AS3...")
-                  bg {
-                      val src = try { E.as3(c.pack) } catch (t: Throwable) {
-                          "AS3 decompile failed:\n" + E.rootCause(t).javaClass.name + ": " + E.rootCause(t).message +
-                          "\n\nUse P-code edit instead.\n\n" + Log.getStackTraceString(E.rootCause(t))
-                      }
-                      runOnUiThread { tv.text = Fmt.paint(src, true); say("AS3 " + src.split("\n").size + " lines") }
-                  }
-              }
-
               private fun searchScreen() {
-                  title.text = "Search in code"
+                  if (E.swf == null) { home(); return }
                   val l = LinearLayout(this); l.orientation = LinearLayout.VERTICAL
-                  val bar = LinearLayout(this); bar.setPadding(dp(8), dp(8), dp(8), dp(4))
-                  bar.addView(btn("Back", T.card) { onBackPressed() })
-                  val cb = CheckBox(this); cb.text = "regex"; cb.setTextColor(T.txt2); cb.textSize = 11f
-                  cb.isChecked = E.lastRegex
-                  bar.addView(cb)
-                  l.addView(bar)
-                  val row = LinearLayout(this); row.orientation = LinearLayout.HORIZONTAL
-                  row.setPadding(dp(10), 0, dp(10), dp(4))
-                  val q = input("word or regex, e.g. premium")
+                  val row = LinearLayout(this); row.setPadding(dp(10), dp(8), dp(10), dp(4))
+                  val q = input(if (E.as3Files.isNotEmpty()) "search in AS3 code" else "search in p-code")
                   q.setText(E.lastQuery)
                   row.addView(q, LinearLayout.LayoutParams(0, -2, 1f))
                   val go = btn("Go", T.accent) { }
@@ -890,111 +1123,59 @@ jobs:
                   l.addView(pb, LinearLayout.LayoutParams(-1, dp(3)))
                   val info = TextView(this); info.setTextColor(T.ok); info.textSize = 11f
                   info.setPadding(dp(14), dp(4), dp(14), dp(4))
+                  info.text = if (E.as3Files.isNotEmpty()) ("AS3 search (" + E.as3Files.size + " files)") else "p-code search"
                   l.addView(info)
                   val holder = FrameLayout(this)
                   l.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
                   content.addView(l)
 
-                  fun paintResults() {
+                  fun paint() {
                       val r = ArrayList(E.results)
                       holder.removeAllViews()
-                      holder.addView(rows(r.map { Pair(it.owner + " :: " + it.label + " :" + it.line, it.text) }, true) { i ->
+                      holder.addView(list(r.map { Pair(it.owner + (if (it.label.isEmpty()) "" else " :: " + it.label) + " :" + it.line, it.text) }, true) { i ->
                           val h = r[i]
-                          push { editor(h.m, h.line, E.lastQuery) }
+                          if (h.file != null) bg {
+                              val txt = E.readFile(h.file)
+                              runOnUiThread { push { showText(E.relName(h.file), txt, true, null, h.file, h.line, E.lastQuery) } }
+                          } else if (h.m != null) {
+                              push { showText(h.owner + " :: " + h.label, Fmt.tidyPcode(E.pcode(h.m)), false, h.m, null, h.line, E.lastQuery) }
+                          }
                       })
-                      info.text = r.size.toString() + " results (kept in memory)"
+                      info.text = r.size.toString() + " results"
                   }
-                  if (E.searched) paintResults() else info.text = "type a word and press Go"
+                  if (E.searched) paint()
 
                   go.setOnClickListener {
                       val text = q.text.toString().trim()
                       if (text.isEmpty()) return@setOnClickListener
-                      E.lastQuery = text; E.lastRegex = cb.isChecked
-                      E.results.clear(); E.searched = true
+                      E.lastQuery = text; E.searched = true; E.results.clear()
                       info.text = "searching..."
                       bg {
-                          val scope = scopeAll ?: E.allMethods { a, b -> say("index " + a + "/" + b) }
-                          scopeAll = scope
-                          val n = E.search(text, cb.isChecked, scope,
-                              { a, b -> runOnUiThread { pb.progress = if (b == 0) 0 else a * 100 / b } },
-                              { h -> E.results.add(h) })
-                          runOnUiThread { pb.progress = 100; paintResults(); say(n.toString() + " matches in " + scope.size + " methods") }
+                          val n = if (E.as3Files.isNotEmpty()) {
+                              E.searchAs3(text, 3000, { a, b -> runOnUiThread { pb.progress = if (b == 0) 0 else a * 100 / b } }, { h -> E.results.add(h) })
+                          } else {
+                              val sc = pscope ?: E.allMethods { a, b -> say("index " + a + "/" + b) }
+                              pscope = sc
+                              E.searchPcode(text, 3000, sc, { a, b -> runOnUiThread { pb.progress = if (b == 0) 0 else a * 100 / b } }, { h -> E.results.add(h) })
+                          }
+                          runOnUiThread { pb.progress = 100; paint() }
+                          say(n.toString() + " matches")
                       }
                   }
               }
 
-              private fun stringScreen() {
-                  title.text = "String constants"
-                  val l = LinearLayout(this); l.orientation = LinearLayout.VERTICAL
-                  val bar = LinearLayout(this); bar.setPadding(dp(8), dp(8), dp(8), dp(4))
-                  bar.addView(btn("Back", T.card) { onBackPressed() })
-                  l.addView(bar)
-                  val row = LinearLayout(this); row.orientation = LinearLayout.HORIZONTAL
-                  row.setPadding(dp(10), 0, dp(10), dp(4))
-                  val q = input("search strings")
-                  row.addView(q, LinearLayout.LayoutParams(0, -2, 1f))
-                  val go = btn("Go", T.accent) { }
-                  val rp = LinearLayout.LayoutParams(-2, -2); rp.setMargins(dp(6), 0, 0, 0)
-                  row.addView(go, rp)
-                  l.addView(row)
-                  val holder = FrameLayout(this)
-                  l.addView(holder, LinearLayout.LayoutParams(-1, 0, 1f))
-                  content.addView(l)
-                  go.setOnClickListener {
-                      val text = q.text.toString().trim().lowercase()
-                      bg {
-                          val out = ArrayList<Pair<Int, String>>()
-                          for (abc in E.abcs) {
-                              val cp = E.f(abc, "constants") ?: continue
-                              val n = try { E.m(cp, "getStringCount") as Int } catch (t: Throwable) { 0 }
-                              for (i in 1 until n) {
-                                  val s = try { E.m(cp, "getString", i) as? String ?: "" } catch (t: Throwable) { "" }
-                                  if (text.isEmpty() || s.lowercase().contains(text)) out.add(Pair(i, s))
-                                  if (out.size >= 5000) break
-                              }
-                          }
-                          runOnUiThread {
-                              holder.removeAllViews()
-                              holder.addView(rows(out.map { Pair("#" + it.first, it.second) }, false) { })
-                              say(out.size.toString() + " strings")
-                          }
-                      }
-                  }
-              }
-
-              private fun savePick() {
-                  if (E.swf == null) { toast("open a file first"); return }
-                  val i = Intent(Intent.ACTION_CREATE_DOCUMENT)
-                  i.addCategory(Intent.CATEGORY_OPENABLE); i.type = "*/*"
-                  i.putExtra(Intent.EXTRA_TITLE, E.name.removeSuffix(".swf") + "-mod.swf")
-                  startActivityForResult(i, 2)
-              }
-
-              private var ed: EditText? = null
-              private var hitLbl: TextView? = null
-              private val hits = ArrayList<IntRange>()
-              private var hitAt = -1
-              private var curM: Mth? = null
-              private var hideDbg = false
-
-              private fun editor(m: Mth, jumpLine: Int, query: String) {
-                  curM = m
-                  title.text = m.label
+              private fun showText(label: String, text: String, as3: Boolean, mm: Mth?, fle: File?, jumpLine: Int = 0, query: String = "") {
+                  curM = mm; curFile = fle; curAs3 = as3
                   hits.clear(); hitAt = -1
+                  title.text = label
                   val l = LinearLayout(this); l.orientation = LinearLayout.VERTICAL
-                  val bar = LinearLayout(this); bar.orientation = LinearLayout.HORIZONTAL
-                  bar.setPadding(dp(8), dp(6), dp(8), dp(2))
+                  val bar = LinearLayout(this); bar.setPadding(dp(8), dp(6), dp(8), dp(2))
                   bar.addView(btn("Back", T.card) { onBackPressed() })
-                  bar.addView(btn("Apply", T.ok) { applyCode() })
-                  bar.addView(btn("Save", T.accent) { savePick() })
-                  bar.addView(btn("Lbl", T.card) { gotoLabel() })
-                  bar.addView(btn("Dbg", T.card) { hideDbg = !hideDbg; reloadEditor(m, jumpLine, query) })
+                  if (fle != null) bar.addView(btn("Apply AS3", T.ok) { applyAs3() })
+                  if (mm != null) bar.addView(btn("Apply", T.ok) { applyCode() })
+                  if (fle != null || mm != null) bar.addView(btn("Save SWF", T.accent) { doSave() })
                   l.addView(bar)
-                  val h = TextView(this); h.text = m.owner; h.setTextColor(T.folder); h.textSize = 10f
-                  h.setPadding(dp(12), 0, dp(12), dp(4))
-                  l.addView(h)
-                  val sr = LinearLayout(this); sr.orientation = LinearLayout.HORIZONTAL
-                  sr.gravity = Gravity.CENTER_VERTICAL
+                  val sr = LinearLayout(this); sr.gravity = Gravity.CENTER_VERTICAL
                   sr.setPadding(dp(10), 0, dp(10), dp(4))
                   val sq = input("find in this code")
                   sr.addView(sq, LinearLayout.LayoutParams(0, -2, 1f))
@@ -1010,32 +1191,25 @@ jobs:
                   e.gravity = Gravity.TOP or Gravity.START
                   e.isVerticalScrollBarEnabled = true; e.setHorizontallyScrolling(false)
                   ed = e
+                  e.setText(Fmt.paint(text, as3))
                   l.addView(e, LinearLayout.LayoutParams(-1, 0, 1f))
                   content.addView(l)
-                  say("loading code...")
+                  val editable = fle != null || mm != null
+                  say(label + " | " + text.split("\n").size + " lines | " + (if (as3) "AS3" else "p-code") + (if (editable) " | EDITABLE" else " | read-only"))
                   sq.addTextChangedListener(object : TextWatcher {
                       override fun afterTextChanged(s: Editable?) { findNow(s?.toString() ?: "") }
                       override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
                       override fun onTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
                   })
-                  bg {
-                      val cached = E.edits[E.key(m)]
-                      val raw = cached ?: Fmt.tidy(E.pcode(m), hideDbg)
-                      runOnUiThread {
-                          e.setText(Fmt.paint(raw, false))
-                          say(m.owner + " | " + raw.split("\n").size + " lines" + (if (cached != null) " | unsaved edit" else ""))
-                          if (query.isNotEmpty()) { sq.setText(query); findNow(query); jumpToLine(jumpLine) }
-                      }
-                  }
+                  if (query.isNotEmpty()) { sq.setText(query); findNow(query); if (jumpLine > 0) jumpToLine(jumpLine) }
               }
 
-              private fun reloadEditor(m: Mth, line: Int, q: String) {
+              private fun applyAs3() {
+                  val fle = curFile ?: return
                   val e = ed ?: return
-                  E.edits[E.key(m)] = e.text.toString()
-                  val raw = Fmt.tidy(E.pcode(m), hideDbg)
-                  e.setText(Fmt.paint(raw, false))
-                  if (q.isNotEmpty()) findNow(q)
-                  toast(if (hideDbg) "debug lines hidden" else "debug lines shown")
+                  E.as3Edits[fle.absolutePath] = e.text.toString()
+                  say("staged " + fle.name + " - press Save SWF")
+                  toast("AS3 staged")
               }
 
               private fun findNow(q: String) {
@@ -1054,13 +1228,13 @@ jobs:
               private fun repaint() {
                   val e = ed ?: return
                   val t = e.text.toString()
-                  val sel = e.selectionStart
-                  val sp = Fmt.paint(t, false)
+                  val sp = Fmt.paint(t, curAs3)
                   for (k in hits.indices) {
                       val r = hits[k]
                       if (r.last >= t.length) continue
                       sp.setSpan(BackgroundColorSpan(if (k == hitAt) T.hitNow else T.hit), r.first, r.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                   }
+                  val sel = e.selectionStart
                   e.setText(sp)
                   if (sel >= 0 && sel <= e.text.length) e.setSelection(sel)
                   val hl = hitLbl
@@ -1094,7 +1268,6 @@ jobs:
                   val off = hits[hitAt].first
                   val end = hits[hitAt].last + 1
                   if (end <= e.text.length) e.setSelection(off, end)
-                  e.requestFocus()
                   e.post {
                       val lay = e.layout ?: return@post
                       val ln = lay.getLineForOffset(off)
@@ -1103,47 +1276,12 @@ jobs:
                   }
               }
 
-              private fun gotoLabel() {
-                  val e = ed ?: return
-                  val t = e.text.toString()
-                  val pos = e.selectionStart.coerceIn(0, t.length)
-                  var a = pos; var b = pos
-                  while (a > 0 && (t[a - 1].isLetterOrDigit() || t[a - 1] == '_')) a--
-                  while (b < t.length && (t[b].isLetterOrDigit() || t[b] == '_')) b++
-                  val word = t.substring(a, b)
-                  if (word.isEmpty()) { toast("put cursor on a label like ofs0052"); return }
-                  val target = word + ":"
-                  var idx = -1
-                  var from = 0
-                  while (true) {
-                      val i = t.indexOf(target, from)
-                      if (i < 0) break
-                      var ls = i
-                      while (ls > 0 && t[ls - 1] != '\n') ls--
-                      if (t.substring(ls, i).trim().isEmpty()) { idx = i; break }
-                      from = i + 1
-                  }
-                  if (idx < 0) { toast("label not found: " + word); return }
-                  e.setSelection(idx, idx + target.length)
-                  e.post {
-                      val lay = e.layout ?: return@post
-                      val ln = lay.getLineForOffset(idx)
-                      val y = lay.getLineTop(ln) - e.height / 3
-                      e.scrollTo(0, if (y < 0) 0 else y)
-                  }
-                  say("jumped to " + word)
-              }
-
               private fun applyCode() {
-                  val m = curM ?: return
+                  val mm = curM ?: return
                   val e = ed ?: return
                   val text = e.text.toString()
                   say("applying...")
-                  bg {
-                      E.applyPcode(m, text)
-                      say("applied - now press Save")
-                      toast("applied")
-                  }
+                  bg { E.applyPcode(mm, text); say("applied - now Save SWF"); toast("applied") }
               }
           }
           '''
@@ -1152,6 +1290,7 @@ jobs:
           build/
           app/build/
           app/libs/
+          api/
           local.properties
           '''
           for path, text in F.items():
@@ -1258,7 +1397,6 @@ jobs:
             -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/jindrapetrik/jpexs-decompiler/releases?per_page=30" -o /tmp/rels.json
           URL=$(jq -r '[.[] | .assets[]? | select(.name|test("^ffdec.*\\.zip$")) | .browser_download_url][0] // empty' /tmp/rels.json)
-          echo "asset: $URL"
           curl -fsSL --retry 3 "$URL" -o /tmp/ffdec.zip
           unzip -o -j /tmp/ffdec.zip '*.jar' -d /tmp/ffdec_raw
           cp /tmp/000-awt-stubs.jar /tmp/ffdec_raw/
@@ -1293,11 +1431,27 @@ jobs:
           print('kept=%d dup=%d MB=%.1f'%(kept,dup,os.path.getsize(OUT)/1048576.0))
           PY
 
+      - name: Dump importer API
+        if: always()
+        run: |
+          mkdir -p api
+          JAR=app/libs/ffdec-all.jar
+          unzip -Z1 "$JAR" | grep -i 'import' | sed 's#/#.#g; s#\.class$##' | sort > api/importer-classes.txt
+          : > api/importer-api.txt
+          for c in $(grep -iE 'AS3ScriptImporter|Replacer' api/importer-classes.txt | head -20); do
+            echo "===== $c =====" >> api/importer-api.txt
+            javap -classpath "$JAR" "$c" >> api/importer-api.txt 2>&1 || true
+          done
+          head -60 api/importer-classes.txt
+
       - run: gradle assembleDebug --no-daemon --stacktrace
 
       - uses: actions/upload-artifact@v4
         if: always()
+        with: { name: importer-api, path: api/*.txt }
+      - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: swf-editor
+          name: swf-editor-as3-edit
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: warn

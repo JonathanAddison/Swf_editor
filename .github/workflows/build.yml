@@ -66,7 +66,7 @@ jobs:
                   applicationId = "org.dadash.swfeditor"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 20
+                  versionCode = 21
                   versionName = "Aurora 1.0"
                   multiDexEnabled = true
               }
@@ -291,7 +291,7 @@ jobs:
                   val tw = w * 0.46f
                   val x = (w - tw) * 0.5f
                   c.drawRoundRect(x, 0f, x + tw, h, tw * 0.5f, tw * 0.5f, track)
-                  val th = (h * span).coerceAtLeast(dpf(26f)).coerceAtMost(h)
+                  val th = (h * span).coerceAtLeast(context.dpf(26f)).coerceAtMost(h)
                   val y = (h - th) * frac
                   thumb.shader = LinearGradient(0f, y, 0f, y + th, P.violet, P.cyan, Shader.TileMode.CLAMP)
                   c.drawRoundRect(x, y, x + tw, y + th, tw * 0.5f, tw * 0.5f, thumb)
@@ -369,10 +369,10 @@ jobs:
                   "int","uint","Number","String","Boolean","Object","Array","Vector","Class","Function",
                   "XML","XMLList","Date","RegExp","Error","MovieClip","Sprite","Event","ByteArray","Dictionary"
               )
-              private val wordRe = Regex("[A-Za-z_$][A-Za-z0-9_$]*")
+              private val wordRe = Regex("[A-Za-z_][A-Za-z0-9_]*")
               private val strRe = Regex("\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])*'")
               private val numRe = Regex("\\b(?:0[xX][0-9a-fA-F]+|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\b")
-              private val fnRe = Regex("\\b([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\(")
+              private val fnRe = Regex("\\b([A-Za-z_][A-Za-z0-9_]*)\\s*\\(")
 
               fun paint(text: String): SpannableStringBuilder {
                   val sp = SpannableStringBuilder(text)
@@ -829,14 +829,12 @@ jobs:
           import android.content.Context
           import android.content.Intent
           import android.graphics.Color
-          import android.graphics.Typeface
           import android.os.Bundle
           import android.text.Editable
           import android.text.SpannableStringBuilder
           import android.text.Spanned
           import android.text.TextWatcher
           import android.text.style.ForegroundColorSpan
-          import android.text.style.StyleSpan
           import android.util.Log
           import android.view.Gravity
           import android.view.View
@@ -851,7 +849,6 @@ jobs:
           import android.widget.ProgressBar
           import android.widget.TextView
           import android.widget.Toast
-          import java.io.File
 
           class MainActivity : Activity() {
 
@@ -883,9 +880,7 @@ jobs:
               private var fileRail: Rail? = null
               private var inRanges = ArrayList<IntRange>()
               private var inIdx = -1
-              private var inQuery = ""
               private var counter: TextView? = null
-              private var openFile: AsFile? = null
 
               private val anim = HashSet<String>()
 
@@ -1020,10 +1015,8 @@ jobs:
               }
 
               private fun syncTabs() {
-                  val on = tabTree
-                  val off = tabSearch
-                  val a = if (tab == 0) on else off
-                  val b = if (tab == 0) off else on
+                  val a = if (tab == 0) tabTree else tabSearch
+                  val b = if (tab == 0) tabSearch else tabTree
                   a.background = grad(dp(12).toFloat(), P.violet, P.indigo)
                   a.setTextColor(Color.WHITE)
                   b.background = round(P.surface2, dp(12).toFloat())
@@ -1138,7 +1131,7 @@ jobs:
                   }
               }
 
-              private fun field(hint: String): EditText {
+              private fun inputField(hint: String): EditText {
                   val e = EditText(this)
                   e.hint = hint
                   e.setHintTextColor(P.text3)
@@ -1322,13 +1315,15 @@ jobs:
 
                   val stats = LinearLayout(this)
                   stats.orientation = LinearLayout.HORIZONTAL
-                  val s1 = statCard("CLASSES", Engine.classCount.toString(), P.violet)
-                  val s2 = statCard("FILES", Engine.files.size.toString(), P.cyan)
-                  val s3 = statCard("LINES", formatK(Engine.totalLines), P.lime)
-                  for (i in listOf(s1, s2, s3).indices) {
+                  val cards = listOf(
+                      statCard("CLASSES", Engine.classCount.toString(), P.violet),
+                      statCard("FILES", Engine.files.size.toString(), P.cyan),
+                      statCard("LINES", formatK(Engine.totalLines), P.lime)
+                  )
+                  for (i in cards.indices) {
                       val lp = LinearLayout.LayoutParams(0, -2, 1f)
                       if (i > 0) lp.marginStart = dp(8)
-                      stats.addView(listOf(s1, s2, s3)[i], lp)
+                      stats.addView(cards[i], lp)
                   }
                   l.addView(stats, LinearLayout.LayoutParams(-1, -2))
 
@@ -1337,7 +1332,7 @@ jobs:
                   val spk = LinearLayout.LayoutParams(-1, dp(26)); spk.topMargin = dp(10); spk.bottomMargin = dp(4)
                   l.addView(spark, spk)
 
-                  val f = field("Filter files and packages")
+                  val f = inputField("Filter files and packages")
                   f.setText(treeFilter)
                   val fp = LinearLayout.LayoutParams(-1, -2); fp.topMargin = dp(6); fp.bottomMargin = dp(8)
                   l.addView(f, fp)
@@ -1353,6 +1348,7 @@ jobs:
                       val lv = ListView(this)
                       lv.divider = null
                       lv.isVerticalScrollBarEnabled = false
+                      lv.setPadding(0, 0, dp(4), dp(8))
                       lv.adapter = object : BaseAdapter() {
                           override fun getCount() = rows.size
                           override fun getItem(p: Int) = rows[p]
@@ -1392,19 +1388,17 @@ jobs:
                               col.orientation = LinearLayout.VERTICAL
                               val a = TextView(this@MainActivity)
                               a.text = node.name
-                              a.setTextColor(if (node.dir) P.text else P.text)
+                              a.setTextColor(P.text)
                               a.textSize = 12.5f
                               a.typeface = if (node.dir) P.medium else P.mono
                               a.maxLines = 1
                               col.addView(a)
                               val meta = if (node.dir) (node.count.toString() + " files")
                                          else ((node.file?.lines ?: 0).toString() + " lines  -  " + (node.file?.pkg ?: ""))
-                              if (meta.isNotBlank()) {
-                                  val b = TextView(this@MainActivity)
-                                  b.text = meta.ifEmpty { "root package" }
-                                  b.setTextColor(P.text3); b.textSize = 9.5f; b.maxLines = 1
-                                  col.addView(b)
-                              }
+                              val b = TextView(this@MainActivity)
+                              b.text = if (meta.isBlank()) "root package" else meta
+                              b.setTextColor(P.text3); b.textSize = 9.5f; b.maxLines = 1
+                              col.addView(b)
                               row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
                               if (!node.dir) {
                                   val kb = TextView(this@MainActivity)
@@ -1420,7 +1414,11 @@ jobs:
                                       .setStartDelay((p.coerceAtMost(14) * 16).toLong())
                                       .setDuration(230).setInterpolator(DecelerateInterpolator()).start()
                               }
-                              return row
+                              val outer = LinearLayout(this@MainActivity)
+                              outer.orientation = LinearLayout.VERTICAL
+                              outer.setPadding(0, 0, 0, dp(5))
+                              outer.addView(row)
+                              return outer
                           }
                       }
                       lv.setOnItemClickListener { _, _, p, _ ->
@@ -1434,12 +1432,7 @@ jobs:
                               push { viewer(fl, 0, "") }
                           }
                       }
-                      val wrap = LinearLayout(this)
-                      wrap.orientation = LinearLayout.VERTICAL
-                      val lp = LinearLayout.LayoutParams(-1, -2); lp.bottomMargin = dp(6)
-                      lv.setPadding(0, 0, dp(4), dp(8))
-                      wrap.addView(railFor(lv), LinearLayout.LayoutParams(-1, 0, 1f))
-                      holder.addView(wrap)
+                      holder.addView(railFor(lv), FrameLayout.LayoutParams(-1, -1))
                       say(rows.size.toString() + " nodes  -  " + Engine.engineUsed)
                   }
                   render()
@@ -1452,6 +1445,8 @@ jobs:
 
               private fun searchScreen() {
                   titleTv.text = "Project search"
+                  var runSearchRef: (String) -> Unit = {}
+
                   val l = LinearLayout(this)
                   l.orientation = LinearLayout.VERTICAL
                   l.setPadding(dp(12), dp(10), dp(12), dp(0))
@@ -1459,7 +1454,7 @@ jobs:
                   val row = LinearLayout(this)
                   row.orientation = LinearLayout.HORIZONTAL
                   row.gravity = Gravity.CENTER_VERTICAL
-                  val q = field("Search ActionScript sources")
+                  val q = inputField("Search ActionScript sources")
                   q.setText(query)
                   row.addView(q, LinearLayout.LayoutParams(0, -2, 1f))
                   val go = action("GO", P.violet, P.indigo) { }
@@ -1474,13 +1469,15 @@ jobs:
 
                   fun drawOpts() {
                       optRow.removeAllViews()
-                      val a = chip("Aa  case", opts.case, P.amber) { opts = opts.copy(case = !opts.case); drawOpts() }
-                      val b = chip("W  word", opts.word, P.lime) { opts = opts.copy(word = !opts.word); drawOpts() }
-                      val c = chip(".*  regex", opts.regex, P.magenta) { opts = opts.copy(regex = !opts.regex); drawOpts() }
-                      for (i in listOf(a, b, c).indices) {
+                      val items = listOf(
+                          chip("Aa  case", opts.case, P.amber) { opts = opts.copy(case = !opts.case); drawOpts() },
+                          chip("W  word", opts.word, P.lime) { opts = opts.copy(word = !opts.word); drawOpts() },
+                          chip(".*  regex", opts.regex, P.magenta) { opts = opts.copy(regex = !opts.regex); drawOpts() }
+                      )
+                      for (i in items.indices) {
                           val lp = LinearLayout.LayoutParams(-2, -2)
                           if (i > 0) lp.marginStart = dp(7)
-                          optRow.addView(listOf(a, b, c)[i], lp)
+                          optRow.addView(items[i], lp)
                       }
                   }
                   drawOpts()
@@ -1492,10 +1489,11 @@ jobs:
                   rsc.addView(recentRow)
                   val rp = LinearLayout.LayoutParams(-1, -2); rp.bottomMargin = dp(6)
                   l.addView(rsc, rp)
+
                   fun drawRecent() {
                       recentRow.removeAllViews()
                       for (r in recent) {
-                          val c = chip(r, false, P.violet) { q.setText(r); runSearch(q.text.toString(), l) }
+                          val c = chip(r, false, P.violet) { q.setText(r); runSearchRef(r) }
                           val lp = LinearLayout.LayoutParams(-2, -2); lp.marginEnd = dp(7)
                           recentRow.addView(c, lp)
                       }
@@ -1514,7 +1512,7 @@ jobs:
                   info.text = if (Engine.files.isEmpty()) "Open a SWF to search" else ("Ready to search " + Engine.files.size + " source files")
                   l.addView(info)
 
-                  val filterBox = field("Search inside these results")
+                  val filterBox = inputField("Search inside these results")
                   filterBox.setText(resultFilter)
                   val fbp = LinearLayout.LayoutParams(-1, -2); fbp.bottomMargin = dp(8)
                   filterBox.visibility = View.GONE
@@ -1539,15 +1537,15 @@ jobs:
                           holder.addView(e)
                           return
                       }
-                      val lv = ListView(this)
-                      lv.divider = null
-                      lv.isVerticalScrollBarEnabled = false
-                      lv.setPadding(0, 0, dp(4), dp(8))
                       val flatRows = ArrayList<Pair<FileHit, Snip?>>()
                       for (h in shown) {
                           flatRows.add(Pair(h, null))
                           for (s in h.snips) flatRows.add(Pair(h, s))
                       }
+                      val lv = ListView(this)
+                      lv.divider = null
+                      lv.isVerticalScrollBarEnabled = false
+                      lv.setPadding(0, 0, dp(4), dp(8))
                       lv.adapter = object : BaseAdapter() {
                           override fun getCount() = flatRows.size
                           override fun getItem(p: Int) = flatRows[p]
@@ -1625,13 +1623,13 @@ jobs:
                           val sn = flatRows[p].second
                           push { viewer(h.f, sn?.line ?: 0, query) }
                       }
-                      holder.addView(railFor(lv))
+                      holder.addView(railFor(lv), FrameLayout.LayoutParams(-1, -1))
                       val totalHits = shown.sumOf { it.total }
                       info.text = shown.size.toString() + " files  -  " + totalHits + " matching lines"
                       filterBox.visibility = View.VISIBLE
                   }
 
-                  fun runSearch(text: String, parent: LinearLayout) {
+                  fun runSearch(text: String) {
                       if (text.isBlank()) return
                       if (Engine.files.isEmpty()) { toast("Open a SWF first"); return }
                       query = text
@@ -1642,15 +1640,20 @@ jobs:
                       info.text = "Searching..."
                       bar.progress = 0
                       bg {
-                          val res = try { Engine.search(text, opts) { a, b -> runOnUiThread { bar.progress = if (b == 0) 0 else a * 100 / b } } }
-                                    catch (t: Throwable) { runOnUiThread { info.text = "Bad pattern: " + (Engine.cause(t).message ?: "invalid") }; emptyList() }
+                          val res = try {
+                              Engine.search(text, opts) { a, b -> runOnUiThread { bar.progress = if (b == 0) 0 else a * 100 / b } }
+                          } catch (t: Throwable) {
+                              runOnUiThread { info.text = "Bad pattern: " + (Engine.cause(t).message ?: "invalid") }
+                              emptyList()
+                          }
                           hits = res
                           runOnUiThread { bar.progress = 100; paint() }
                           say(res.size.toString() + " files matched")
                       }
                   }
 
-                  go.setOnClickListener { runSearch(q.text.toString(), l) }
+                  runSearchRef = { t -> runSearch(t) }
+                  go.setOnClickListener { runSearch(q.text.toString()) }
                   filterBox.addTextChangedListener(object : TextWatcher {
                       override fun afterTextChanged(s: Editable?) { resultFilter = s?.toString() ?: ""; paint() }
                       override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
@@ -1660,9 +1663,9 @@ jobs:
               }
 
               private fun previewSpan(sb: SpannableStringBuilder, s: Int, e: Int, q: String): SpannableStringBuilder {
-                  sb.setSpan(ForegroundColorSpan(P.text3), 0, s, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  if (s > 0) sb.setSpan(ForegroundColorSpan(P.text3), 0, s, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                   sb.setSpan(ForegroundColorSpan(P.code), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                  sb.setSpan(ForegroundColorSpan(P.text3), e, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  if (e < sb.length) sb.setSpan(ForegroundColorSpan(P.text3), e, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                   if (q.isNotBlank()) {
                       val ranges = try { Engine.findIn(sb.toString(), q, opts) } catch (t: Throwable) { emptyList() }
                       Syntax.mark(sb, ranges.filter { it.first >= s && it.last < e }, -1)
@@ -1671,7 +1674,6 @@ jobs:
               }
 
               private fun viewer(f: AsFile, jumpLine: Int, q: String) {
-                  openFile = f
                   titleTv.text = f.name + ".as"
                   val text = Engine.text(f)
                   val l = LinearLayout(this)
@@ -1710,7 +1712,7 @@ jobs:
                   val srow = LinearLayout(this)
                   srow.orientation = LinearLayout.HORIZONTAL
                   srow.gravity = Gravity.CENTER_VERTICAL
-                  val sq = field("Find in this file")
+                  val sq = inputField("Find in this file")
                   srow.addView(sq, LinearLayout.LayoutParams(0, -2, 1f))
                   val cnt = TextView(this)
                   cnt.text = "0/0"
@@ -1770,7 +1772,6 @@ jobs:
                   }
 
                   fun findNow(term: String) {
-                      inQuery = term
                       inRanges = ArrayList(Engine.findIn(ed.text.toString(), term, opts))
                       inIdx = if (inRanges.isEmpty()) -1 else 0
                       refresh()

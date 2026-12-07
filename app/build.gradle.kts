@@ -10,29 +10,9 @@ android {
     defaultConfig {
         applicationId = "dev.flashforge.app"
         minSdk = 26
-        targetSdk = 35
-        versionCode = 8
-        versionName = "1.4.3"
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-    }
-
-    flavorDimensions += "runtimeAbi"
-    productFlavors {
-        create("arm32") {
-            dimension = "runtimeAbi"
-            ndk { abiFilters += setOf("armeabi-v7a") }
-            versionNameSuffix = "-arm32"
-        }
-        create("arm64") {
-            dimension = "runtimeAbi"
-            ndk { abiFilters += setOf("arm64-v8a") }
-            versionNameSuffix = "-arm64"
-        }
-        create("x64") {
-            dimension = "runtimeAbi"
-            ndk { abiFilters += setOf("x86_64") }
-            versionNameSuffix = "-x64"
-        }
+        targetSdk = 36
+        versionCode = 1
+        versionName = "1.0.0"
     }
 
     buildTypes {
@@ -49,23 +29,14 @@ android {
         }
     }
 
-    packaging {
-        jniLibs {
-            useLegacyPackaging = true
-            keepDebugSymbols += setOf("**/libproot.so", "**/libproot-loader.so", "**/libtalloc.so", "**/libandroid-shmem.so")
-        }
-    }
-
-    androidResources {
-        noCompress += listOf("gz")
-    }
-
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    buildFeatures { compose = true }
+    buildFeatures {
+        compose = true
+    }
 }
 
 dependencies {
@@ -75,8 +46,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
-    implementation("org.apache.commons:commons-compress:1.28.0")
+    implementation("com.squareup.okhttp3:okhttp:5.5.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
-    testImplementation("junit:junit:4.13.2")
 }

@@ -66,8 +66,8 @@ jobs:
                   applicationId = "org.dadash.swfeditor"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 22
-                  versionName = "Aurora 1.1"
+                  versionCode = 23
+                  versionName = "Aurora 1.2"
                   multiDexEnabled = true
               }
               compileOptions {
@@ -443,6 +443,8 @@ jobs:
           import java.io.ByteArrayInputStream
           import java.io.File
           import java.io.InputStream
+          import java.lang.reflect.Modifier
+          import java.lang.reflect.Proxy
 
           data class AsFile(val file: File, val rel: String, val pkg: String, val name: String, val lines: Int, val bytes: Int, val iface: Boolean)
           data class Snip(val line: Int, val before: String, val text: String, val after: String)
@@ -475,7 +477,9 @@ jobs:
               private val textCache = LinkedHashMap<String, String>()
               private var dexIndex: List<String>? = null
 
-              fun note(s: String) { notes.append(s).append('\n') }
+              private class Inv(val ok: Boolean, val value: Any?)
+
+              fun note(s: String) { if (notes.length < 12000) notes.append(s).append('\n') }
 
               fun cause(t: Throwable): Throwable {
                   var x = t; var g = 0
@@ -509,11 +513,8 @@ jobs:
                   for (s in suffixes) {
                       val hit = all.firstOrNull { it.endsWith(s) }
                       if (hit != null) {
-                          try { return Class.forName(hit) } catch (t: Throwable) { note("forName " + hit + ": " + cause(t)) }
+                          try { return Class.forName(hit) } catch (t: Throwable) { }
                       }
-                  }
-                  for (s in suffixes) {
-                      try { return Class.forName("com.jpexs.decompiler.flash." + s) } catch (t: Throwable) { }
                   }
                   return null
               }
@@ -542,6 +543,21 @@ jobs:
                   else -> null
               }
 
+              private fun argFor(p: Class<*>, pool: List<Any?>): Any? {
+                  val v = pool.firstOrNull { it != null && box(p).isInstance(it) }
+                  if (v != null) return v
+                  return when {
+                      p.isPrimitive -> prim(p)
+                      p == String::class.java -> ""
+                      java.util.List::class.java.isAssignableFrom(p) -> ArrayList<Any>()
+                      java.util.Set::class.java.isAssignableFrom(p) -> HashSet<Any>()
+                      java.util.Map::class.java.isAssignableFrom(p) -> HashMap<Any, Any>()
+                      p.isArray -> java.lang.reflect.Array.newInstance(p.componentType, 0)
+                      p.isInterface -> Proxy.newProxyInstance(p.classLoader, arrayOf(p)) { _, _, _ -> null }
+                      else -> null
+                  }
+              }
+
               private fun call(o: Any, n: String, vararg a: Any?): Any? {
                   val cs = o.javaClass.methods.filter { it.name == n && it.parameterTypes.size == a.size }
                   if (cs.isEmpty()) throw NoSuchMethodException(o.javaClass.simpleName + "." + n)
@@ -557,33 +573,89 @@ jobs:
 
               private fun field(o: Any, n: String): Any? = o.javaClass.getField(n).get(o)
 
+              private fun readMember(o: Any, n: String): Any? {
+                  try { return o.javaClass.getField(n).get(o) } catch (t: Throwable) { }
+                  try { val f = o.javaClass.getDeclaredField(n); f.isAccessible = true; return f.get(o) } catch (t: Throwable) { }
+                  val getter = "get" + n.replaceFirstChar { it.uppercase() }
+                  try { return o.javaClass.getMethod(getter).invoke(o) } catch (t: Throwable) { }
+                  return null
+              }
+
               private fun construct(cls: Class<*>, pool: List<Any?>): Any? {
                   for (c in cls.constructors.sortedBy { it.parameterTypes.size }) {
-                      val pts = c.parameterTypes
-                      val args = arrayOfNulls<Any>(pts.size)
-                      for (i in pts.indices) {
-                          val p = pts[i]
-                          val v = pool.firstOrNull { it != null && box(p).isInstance(it) }
-                          args[i] = v ?: if (p.isPrimitive) prim(p) else null
-                      }
+                      val args = c.parameterTypes.map { argFor(it, pool) }.toTypedArray()
                       try { c.isAccessible = true; return c.newInstance(*args) } catch (t: Throwable) { }
                   }
                   return null
               }
 
-              private fun flex(cls: Class<*>, inst: Any?, names: List<String>, pool: List<Any?>): Boolean {
-                  var ok = false
+              private fun invokeAny(cls: Class<*>, inst: Any?, names: List<String>, pool: List<Any?>): Inv {
                   for (mm in cls.methods.filter { names.contains(it.name) }) {
-                      val pts = mm.parameterTypes
-                      val args = arrayOfNulls<Any>(pts.size)
-                      for (i in pts.indices) {
-                          val p = pts[i]
-                          val v = pool.firstOrNull { it != null && box(p).isInstance(it) }
-                          args[i] = v ?: if (p.isPrimitive) prim(p) else null
+                      val args = mm.parameterTypes.map { argFor(it, pool) }.toTypedArray()
+                      try {
+                          mm.isAccessible = true
+                          val target = if (Modifier.isStatic(mm.modifiers)) null else (inst ?: construct(cls, pool))
+                          val r = mm.invoke(target, *args)
+                          return Inv(true, r)
+                      } catch (t: Throwable) {
+                          note("invoke " + cls.simpleName + "." + mm.name + "/" + mm.parameterTypes.size + ": " + cause(t))
                       }
-                      try { mm.isAccessible = true; mm.invoke(inst, *args); ok = true } catch (t: Throwable) { }
                   }
-                  return ok
+                  return Inv(false, null)
+              }
+
+              private fun enumVal(cls: Class<*>?, vararg names: String): Any? {
+                  if (cls == null) return null
+                  val ks = cls.enumConstants ?: return null
+                  for (n in names) {
+                      val h = ks.firstOrNull { it.toString() == n }
+                      if (h != null) return h
+                  }
+                  return ks.firstOrNull()
+              }
+
+              private fun saveExported(res: Any?, base: File): Int {
+                  var n = 0
+                  val items = when (res) {
+                      is List<*> -> res
+                      null -> emptyList<Any?>()
+                      else -> listOf(res)
+                  }
+                  for (item in items) {
+                      if (item == null) continue
+                      val cls = item.javaClass
+                      var saved = false
+                      for (m in cls.methods.filter { it.name == "save" && it.parameterTypes.size == 1 && it.parameterTypes[0] == File::class.java }) {
+                          try { m.isAccessible = true; m.invoke(item, base); saved = true; break } catch (t: Throwable) { }
+                      }
+                      if (!saved) {
+                          val fn = (readMember(item, "filename") ?: readMember(item, "name")) as? String
+                          val data = readMember(item, "data") as? ByteArray
+                          if (fn != null && data != null) {
+                              val out = File(base, fn)
+                              out.parentFile?.mkdirs()
+                              out.writeBytes(data)
+                              saved = true
+                          }
+                      }
+                      if (saved) n++
+                  }
+                  return n
+              }
+
+              private fun writerText(w: Any): String {
+                  val s = try { w.toString() } catch (t: Throwable) { "" }
+                  if (s.isNotBlank()) return s
+                  for (f in w.javaClass.declaredFields) {
+                      if (StringBuilder::class.java.isAssignableFrom(f.type)) {
+                          try {
+                              f.isAccessible = true
+                              val sb = f.get(w) as? StringBuilder
+                              if (sb != null && sb.isNotEmpty()) return sb.toString()
+                          } catch (t: Throwable) { }
+                      }
+                  }
+                  return s
               }
 
               fun load(bytes: ByteArray, name: String, prog: (String, Int) -> Unit) {
@@ -604,7 +676,7 @@ jobs:
                       if (t == null) continue
                       try { val a = call(t, "getABC"); if (a != null) abcs.add(a) } catch (t2: Throwable) { }
                   }
-                  note("classes=" + classCount + " abc=" + abcs.size + " jpexClasses=" + jpexClasses().size)
+                  note("classes=" + classCount + " abc=" + abcs.size)
                   prog("Decompiling ActionScript 3", 12)
                   decompile(s, prog)
                   prog("Indexing source tree", 88)
@@ -622,27 +694,37 @@ jobs:
                   val swfFile = File(base, "input.swf")
                   swfFile.writeBytes(raw)
 
+                  val isAS3 = try { call(s, "isAS3") as? Boolean ?: true } catch (t: Throwable) { true }
                   val mdCls = findClass("exporters.modes.ScriptExportMode", "ScriptExportMode")
-                  val md = try {
-                      val ks = mdCls?.enumConstants
-                      ks?.firstOrNull { it.toString() == "AS" } ?: ks?.get(0)
-                  } catch (t: Throwable) { null }
+                  val md = enumVal(mdCls, if (isAS3) "AS" else "AS2", "AS3", "AS")
                   val setCls = findClass("exporters.settings.ScriptExportSettings", "ScriptExportSettings")
-                  val settings = if (setCls != null) construct(setCls, listOf(md, java.lang.Boolean.FALSE)) else null
+                  val settings = if (setCls != null) construct(setCls, listOf(md, false, true, "", 0, base, s)) else null
+                  val pool = listOf(s, base, swfFile, base.absolutePath, swfFile.absolutePath, settings, md, "")
 
                   var done = false
-                  val exporters = jpexClasses().filter { it.contains("exporters") && it.contains("Script") && it.endsWith("Exporter") }
-                  note("exporterCandidates=" + exporters)
-                  for (cn in exporters + listOf("com.jpexs.decompiler.flash.exporters.ScriptExporter")) {
+                  val candidates = jpexClasses().filter {
+                      it.endsWith("AS3ScriptExporter") || it.endsWith("AS2ScriptExporter") || it.endsWith("ScriptExporter")
+                  }.sortedBy {
+                      when {
+                          it.endsWith("AS3ScriptExporter") -> 0
+                          it.endsWith("ScriptExporter") -> 1
+                          else -> 2
+                      }
+                  }
+                  note("exporters=" + candidates)
+                  for (cn in candidates) {
                       if (done) break
                       try {
                           val cls = Class.forName(cn)
-                          val inst = construct(cls, listOf(s, settings, md, base, swfFile, null))
+                          val inst = construct(cls, pool)
                           prog("FFDec " + cn.substringAfterLast('.'), 24)
-                          val pool = listOf(s, swfFile.absolutePath, base.absolutePath, base, swfFile, settings, md, null)
-                          flex(cls, inst, listOf("exportScripts", "exportScript", "export"), pool)
-                          val n = countAs(base)
-                          if (n > 0) { engineUsed = cn.substringAfterLast('.'); done = true }
+                          val res = invokeAny(cls, inst, listOf("exportScripts", "exportScript", "export"), pool)
+                          if (res.ok) {
+                              val saved = saveExported(res.value, base)
+                              val n = countAs(base)
+                              note(cn + " returned=" + (res.value?.javaClass?.simpleName ?: "void") + " saved=" + saved + " onDisk=" + n)
+                              if (n > 0) { engineUsed = cn.substringAfterLast('.'); done = true }
+                          }
                       } catch (t: Throwable) { note(cn + ": " + cause(t)) }
                   }
 
@@ -651,8 +733,8 @@ jobs:
                       val ai = abcIndex(s)
                       val cdCls = findClass("abc.types.ConvertData", "ConvertData")
                       val cd = if (cdCls != null) construct(cdCls, listOf(null)) else null
-                      val wCls = findClass("helpers.StringBuilderTextWriter", "helpers.HighlightedTextWriter", "StringBuilderTextWriter", "HighlightedTextWriter")
-                      note("ai=" + (ai?.javaClass?.name ?: "null") + " writer=" + (wCls?.name ?: "null") + " cd=" + (cdCls?.name ?: "null"))
+                      val wCls = findClass("helpers.StringBuilderTextWriter", "helpers.HighlightedTextWriter")
+                      note("ai=" + (ai?.javaClass?.name ?: "null") + " writer=" + (wCls?.name ?: "null"))
                       var ok = 0
                       for (i in packs.indices) {
                           val p = packs[i]
@@ -661,15 +743,15 @@ jobs:
                               val cp = call(p, "getClassPath") ?: continue
                               val simple = field(cp, "className") as? String ?: continue
                               val pkg = field(cp, "packageStr")?.toString() ?: ""
-                              val w = if (wCls != null) construct(wCls, listOf(StringBuilder(), java.lang.Integer(4))) else null
-                              if (w == null) { if (i == 0) note("writer instance null"); continue }
+                              val w = if (wCls != null) construct(wCls, listOf(StringBuilder(), 4)) else null
+                              if (w == null) { if (i == 0) note("writer null"); continue }
                               val txt = source(p, ai, w, cd, md)
                               if (txt.isNotBlank()) {
                                   val dir = File(base, "scripts/" + pkg.replace('.', '/'))
                                   dir.mkdirs()
                                   File(dir, simple + ".as").writeText(txt)
                                   ok++
-                              } else if (i < 3) note("blank source for " + simple)
+                              } else if (i < 3) note("blank " + simple)
                           } catch (t: Throwable) { if (i < 6) note("class " + i + ": " + cause(t)) }
                       }
                       if (ok > 0) { engineUsed = "toSource"; done = true }
@@ -681,33 +763,22 @@ jobs:
                   for (n in listOf("getLocalAbcIndex", "getAbcIndex")) {
                       try { val v = call(s, n); if (v != null) return v } catch (t: Throwable) { }
                   }
-                  val cls = findClass("abc.AbcIndexing", "AbcIndexing") ?: return null
+                  val cls = findClass("abc.avm2.parser.script.AbcIndexing", "AbcIndexing") ?: return null
                   return construct(cls, listOf(s, abcs, packs))
               }
 
               private fun source(pack: Any, ai: Any?, w: Any, cd: Any?, md: Any?): String {
+                  val pool = listOf(ai, w, cd, md, ArrayList<Any>(), HashSet<Any>(), "")
                   for (mm in pack.javaClass.methods.filter { it.name == "toSource" }) {
-                      val pts = mm.parameterTypes
-                      val args = arrayOfNulls<Any>(pts.size)
-                      for (i in pts.indices) {
-                          val p = pts[i]
-                          args[i] = when {
-                              ai != null && p.isInstance(ai) -> ai
-                              p.isInstance(w) -> w
-                              md != null && p.isInstance(md) -> md
-                              cd != null && p.isInstance(cd) -> cd
-                              java.util.List::class.java.isAssignableFrom(p) -> ArrayList<Any>()
-                              java.util.Set::class.java.isAssignableFrom(p) -> HashSet<Any>()
-                              p.isPrimitive -> prim(p)
-                              else -> null
-                          }
-                      }
+                      val args = mm.parameterTypes.map { argFor(it, pool) }.toTypedArray()
                       try {
                           mm.isAccessible = true
                           mm.invoke(pack, *args)
-                          val t = w.toString()
+                          val t = writerText(w)
                           if (t.isNotBlank()) return t
-                      } catch (t: Throwable) { }
+                      } catch (t: Throwable) {
+                          note("toSource/" + mm.parameterTypes.size + ": " + cause(t))
+                      }
                   }
                   return ""
               }
@@ -716,7 +787,7 @@ jobs:
                   val base = File(appDir ?: File("/data/local/tmp"), "as3")
                   val scripts = File(base, "scripts")
                   val rootDir = if (scripts.isDirectory) scripts else base
-                  val list = rootDir.walkTopDown().filter { it.isFile && it.name.endsWith(".as") && it.name != "input.swf" }.toList()
+                  val list = rootDir.walkTopDown().filter { it.isFile && it.name.endsWith(".as") }.toList()
                   for (f in list) {
                       val rel = f.absolutePath.removePrefix(rootDir.absolutePath + "/")
                       val txt = try { f.readText() } catch (t: Throwable) { "" }
@@ -2050,11 +2121,8 @@ jobs:
           print('kept=%d dup=%d MB=%.1f' % (kept, dup, os.path.getsize(OUT) / 1048576.0))
           z = zipfile.ZipFile(OUT)
           exp = [n for n in z.namelist() if 'exporters' in n and n.endswith('.class')]
-          helpers = [n for n in z.namelist() if 'helpers' in n and 'Writer' in n and n.endswith('.class')]
           print('exporter classes:', len(exp))
           print('\n'.join(exp[:40]))
-          print('writer classes:', len(helpers))
-          print('\n'.join(helpers[:20]))
           PY
 
       - name: Build debug APK

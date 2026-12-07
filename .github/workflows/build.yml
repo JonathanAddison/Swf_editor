@@ -66,8 +66,8 @@ jobs:
                   applicationId = "org.dadash.swfeditor"
                   minSdk = 24
                   targetSdk = 34
-                  versionCode = 21
-                  versionName = "Aurora 1.0"
+                  versionCode = 22
+                  versionName = "Aurora 1.1"
                   multiDexEnabled = true
               }
               compileOptions {
@@ -439,6 +439,7 @@ jobs:
           F['app/src/main/java/org/dadash/swfeditor/Engine.kt'] = r'''
           package org.dadash.swfeditor
 
+          import dalvik.system.DexFile
           import java.io.ByteArrayInputStream
           import java.io.File
           import java.io.InputStream
@@ -456,6 +457,7 @@ jobs:
 
           object Engine {
               var appDir: File? = null
+              var apkPath: String? = null
               var swfName = ""
               var swfBytes = 0
               var swfVersion = 0
@@ -467,8 +469,11 @@ jobs:
               var totalLines = 0
               val notes = StringBuilder()
               private var swf: Any? = null
+              private var raw: ByteArray = ByteArray(0)
               private val packs = ArrayList<Any>()
+              private val abcs = ArrayList<Any>()
               private val textCache = LinkedHashMap<String, String>()
+              private var dexIndex: List<String>? = null
 
               fun note(s: String) { notes.append(s).append('\n') }
 
@@ -476,6 +481,41 @@ jobs:
                   var x = t; var g = 0
                   while (x.cause != null && x.cause !== x && g < 24) { x = x.cause!!; g++ }
                   return x
+              }
+
+              @Suppress("DEPRECATION")
+              private fun jpexClasses(): List<String> {
+                  val cached = dexIndex
+                  if (cached != null) return cached
+                  val out = ArrayList<String>()
+                  val p = apkPath
+                  if (p != null) {
+                      try {
+                          val df = DexFile(p)
+                          val en = df.entries()
+                          while (en.hasMoreElements()) {
+                              val n = en.nextElement()
+                              if (n.startsWith("com.jpexs.")) out.add(n)
+                          }
+                          df.close()
+                      } catch (t: Throwable) { note("dexindex: " + cause(t)) }
+                  }
+                  dexIndex = out
+                  return out
+              }
+
+              private fun findClass(vararg suffixes: String): Class<*>? {
+                  val all = jpexClasses()
+                  for (s in suffixes) {
+                      val hit = all.firstOrNull { it.endsWith(s) }
+                      if (hit != null) {
+                          try { return Class.forName(hit) } catch (t: Throwable) { note("forName " + hit + ": " + cause(t)) }
+                      }
+                  }
+                  for (s in suffixes) {
+                      try { return Class.forName("com.jpexs.decompiler.flash." + s) } catch (t: Throwable) { }
+                  }
+                  return null
               }
 
               private fun box(c: Class<*>): Class<*> = when (c.name) {
@@ -517,26 +557,23 @@ jobs:
 
               private fun field(o: Any, n: String): Any? = o.javaClass.getField(n).get(o)
 
-              private fun make(cls: Class<*>): Any? {
+              private fun construct(cls: Class<*>, pool: List<Any?>): Any? {
                   for (c in cls.constructors.sortedBy { it.parameterTypes.size }) {
-                      try {
-                          val args = c.parameterTypes.map { p ->
-                              when {
-                                  p.isPrimitive -> if (p.name == "int") 4 else prim(p)
-                                  p == java.lang.StringBuilder::class.java -> StringBuilder()
-                                  else -> null
-                              }
-                          }.toTypedArray()
-                          c.isAccessible = true
-                          return c.newInstance(*args)
-                      } catch (t: Throwable) { }
+                      val pts = c.parameterTypes
+                      val args = arrayOfNulls<Any>(pts.size)
+                      for (i in pts.indices) {
+                          val p = pts[i]
+                          val v = pool.firstOrNull { it != null && box(p).isInstance(it) }
+                          args[i] = v ?: if (p.isPrimitive) prim(p) else null
+                      }
+                      try { c.isAccessible = true; return c.newInstance(*args) } catch (t: Throwable) { }
                   }
                   return null
               }
 
-              private fun flex(cls: Class<*>, inst: Any?, name: String, pool: List<Any?>): Boolean {
+              private fun flex(cls: Class<*>, inst: Any?, names: List<String>, pool: List<Any?>): Boolean {
                   var ok = false
-                  for (mm in cls.methods.filter { it.name == name }) {
+                  for (mm in cls.methods.filter { names.contains(it.name) }) {
                       val pts = mm.parameterTypes
                       val args = arrayOfNulls<Any>(pts.size)
                       for (i in pts.indices) {
@@ -550,9 +587,9 @@ jobs:
               }
 
               fun load(bytes: ByteArray, name: String, prog: (String, Int) -> Unit) {
-                  files.clear(); expanded.clear(); packs.clear(); textCache.clear()
+                  files.clear(); expanded.clear(); packs.clear(); abcs.clear(); textCache.clear()
                   notes.setLength(0); engineUsed = ""; totalLines = 0; classCount = 0
-                  swfName = name; swfBytes = bytes.size
+                  swfName = name; swfBytes = bytes.size; raw = bytes
                   swfVersion = if (bytes.size > 3) bytes[3].toInt() and 0xFF else 0
                   prog("Opening SWF container", 4)
                   val c = Class.forName("com.jpexs.decompiler.flash.SWF")
@@ -562,6 +599,12 @@ jobs:
                   val ps = call(s, "getAS3Packs") as? List<*> ?: emptyList<Any?>()
                   for (p in ps) if (p != null) packs.add(p)
                   classCount = packs.size
+                  val tl = call(s, "getAbcList") as? List<*> ?: emptyList<Any?>()
+                  for (t in tl) {
+                      if (t == null) continue
+                      try { val a = call(t, "getABC"); if (a != null) abcs.add(a) } catch (t2: Throwable) { }
+                  }
+                  note("classes=" + classCount + " abc=" + abcs.size + " jpexClasses=" + jpexClasses().size)
                   prog("Decompiling ActionScript 3", 12)
                   decompile(s, prog)
                   prog("Indexing source tree", 88)
@@ -569,48 +612,47 @@ jobs:
                   prog("Ready", 100)
               }
 
-              private fun mode(): Any? = try {
-                  val c = Class.forName("com.jpexs.decompiler.flash.exporters.modes.ScriptExportMode")
-                  val ks = c.enumConstants
-                  ks?.firstOrNull { it.toString() == "AS" } ?: ks?.get(0)
-              } catch (t: Throwable) { null }
-
-              private fun writer(): Any? {
-                  for (n in listOf("com.jpexs.decompiler.flash.helpers.HighlightedTextWriter",
-                                   "com.jpexs.decompiler.flash.helpers.StringBuilderTextWriter")) {
-                      try { val v = make(Class.forName(n)); if (v != null) return v } catch (t: Throwable) { }
-                  }
-                  return null
-              }
-
-              private fun abcIndex(s: Any): Any? {
-                  for (n in listOf("getLocalAbcIndex", "getAbcIndex")) {
-                      try { val v = call(s, n); if (v != null) return v } catch (t: Throwable) { }
-                  }
-                  return null
-              }
+              private fun countAs(base: File): Int =
+                  base.walkTopDown().count { it.isFile && it.name.endsWith(".as") }
 
               private fun decompile(s: Any, prog: (String, Int) -> Unit) {
                   val base = File(appDir ?: File("/data/local/tmp"), "as3")
                   if (base.exists()) base.deleteRecursively()
                   base.mkdirs()
-                  val md = mode()
+                  val swfFile = File(base, "input.swf")
+                  swfFile.writeBytes(raw)
+
+                  val mdCls = findClass("exporters.modes.ScriptExportMode", "ScriptExportMode")
+                  val md = try {
+                      val ks = mdCls?.enumConstants
+                      ks?.firstOrNull { it.toString() == "AS" } ?: ks?.get(0)
+                  } catch (t: Throwable) { null }
+                  val setCls = findClass("exporters.settings.ScriptExportSettings", "ScriptExportSettings")
+                  val settings = if (setCls != null) construct(setCls, listOf(md, java.lang.Boolean.FALSE)) else null
+
                   var done = false
-                  try {
-                      val expCls = Class.forName("com.jpexs.decompiler.flash.exporters.ScriptExporter")
-                      val exp = make(expCls)
-                      val setCls = Class.forName("com.jpexs.decompiler.flash.exporters.settings.ScriptExportSettings")
-                      val settings = make(setCls)
-                      prog("FFDec ScriptExporter", 24)
-                      flex(expCls, exp, "exportScripts", listOf(s, base.absolutePath, base, settings, md, null))
-                      val n = base.walkTopDown().count { it.isFile && it.name.endsWith(".as") }
-                      if (n > 0) { engineUsed = "ScriptExporter"; done = true }
-                  } catch (t: Throwable) { note("exporter: " + cause(t)) }
+                  val exporters = jpexClasses().filter { it.contains("exporters") && it.contains("Script") && it.endsWith("Exporter") }
+                  note("exporterCandidates=" + exporters)
+                  for (cn in exporters + listOf("com.jpexs.decompiler.flash.exporters.ScriptExporter")) {
+                      if (done) break
+                      try {
+                          val cls = Class.forName(cn)
+                          val inst = construct(cls, listOf(s, settings, md, base, swfFile, null))
+                          prog("FFDec " + cn.substringAfterLast('.'), 24)
+                          val pool = listOf(s, swfFile.absolutePath, base.absolutePath, base, swfFile, settings, md, null)
+                          flex(cls, inst, listOf("exportScripts", "exportScript", "export"), pool)
+                          val n = countAs(base)
+                          if (n > 0) { engineUsed = cn.substringAfterLast('.'); done = true }
+                      } catch (t: Throwable) { note(cn + ": " + cause(t)) }
+                  }
 
                   if (!done) {
                       prog("FFDec per-class decompiler", 30)
                       val ai = abcIndex(s)
-                      val cd = try { make(Class.forName("com.jpexs.decompiler.flash.abc.types.ConvertData")) } catch (t: Throwable) { null }
+                      val cdCls = findClass("abc.types.ConvertData", "ConvertData")
+                      val cd = if (cdCls != null) construct(cdCls, listOf(null)) else null
+                      val wCls = findClass("helpers.StringBuilderTextWriter", "helpers.HighlightedTextWriter", "StringBuilderTextWriter", "HighlightedTextWriter")
+                      note("ai=" + (ai?.javaClass?.name ?: "null") + " writer=" + (wCls?.name ?: "null") + " cd=" + (cdCls?.name ?: "null"))
                       var ok = 0
                       for (i in packs.indices) {
                           val p = packs[i]
@@ -619,19 +661,28 @@ jobs:
                               val cp = call(p, "getClassPath") ?: continue
                               val simple = field(cp, "className") as? String ?: continue
                               val pkg = field(cp, "packageStr")?.toString() ?: ""
-                              val w = writer() ?: continue
+                              val w = if (wCls != null) construct(wCls, listOf(StringBuilder(), java.lang.Integer(4))) else null
+                              if (w == null) { if (i == 0) note("writer instance null"); continue }
                               val txt = source(p, ai, w, cd, md)
                               if (txt.isNotBlank()) {
                                   val dir = File(base, "scripts/" + pkg.replace('.', '/'))
                                   dir.mkdirs()
                                   File(dir, simple + ".as").writeText(txt)
                                   ok++
-                              }
-                          } catch (t: Throwable) { note("class " + i + ": " + cause(t)) }
+                              } else if (i < 3) note("blank source for " + simple)
+                          } catch (t: Throwable) { if (i < 6) note("class " + i + ": " + cause(t)) }
                       }
                       if (ok > 0) { engineUsed = "toSource"; done = true }
                   }
                   if (!done) throw IllegalStateException("FFDec could not produce ActionScript.\n\n" + notes.toString())
+              }
+
+              private fun abcIndex(s: Any): Any? {
+                  for (n in listOf("getLocalAbcIndex", "getAbcIndex")) {
+                      try { val v = call(s, n); if (v != null) return v } catch (t: Throwable) { }
+                  }
+                  val cls = findClass("abc.AbcIndexing", "AbcIndexing") ?: return null
+                  return construct(cls, listOf(s, abcs, packs))
               }
 
               private fun source(pack: Any, ai: Any?, w: Any, cd: Any?, md: Any?): String {
@@ -665,7 +716,7 @@ jobs:
                   val base = File(appDir ?: File("/data/local/tmp"), "as3")
                   val scripts = File(base, "scripts")
                   val rootDir = if (scripts.isDirectory) scripts else base
-                  val list = rootDir.walkTopDown().filter { it.isFile && it.name.endsWith(".as") }.toList()
+                  val list = rootDir.walkTopDown().filter { it.isFile && it.name.endsWith(".as") && it.name != "input.swf" }.toList()
                   for (f in list) {
                       val rel = f.absolutePath.removePrefix(rootDir.absolutePath + "/")
                       val txt = try { f.readText() } catch (t: Throwable) { "" }
@@ -906,6 +957,7 @@ jobs:
                   window.statusBarColor = P.voidc
                   window.navigationBarColor = P.voidc
                   Engine.appDir = getExternalFilesDir(null) ?: filesDir
+                  Engine.apkPath = applicationInfo.sourceDir
 
                   shell = FrameLayout(this)
                   shell.background = grad(0f, P.voidc, P.base, P.deep)
@@ -1963,7 +2015,7 @@ jobs:
           curl -fsSL --retry 3 "$URL" -o /tmp/ffdec.zip
           unzip -o -j /tmp/ffdec.zip '*.jar' -d /tmp/ffdec_raw
           cp /tmp/000-awt-stubs.jar /tmp/ffdec_raw/
-          ls -1 /tmp/ffdec_raw/*.jar | wc -l
+          ls -1 /tmp/ffdec_raw/*.jar
 
       - name: Merge jars into one
         run: |
@@ -1977,9 +2029,10 @@ jobs:
           def rank(p):
               n = os.path.basename(p).lower()
               if n.startswith('000-'): return (0, n)
-              if n == 'ffdec_lib.jar': return (1, n)
-              if 'fix' in n: return (2, n)
-              return (3, n)
+              if n == 'ffdec.jar': return (1, n)
+              if n == 'ffdec_lib.jar': return (2, n)
+              if 'fix' in n: return (3, n)
+              return (4, n)
           jars.sort(key=rank)
           seen = set(); kept = dup = 0
           with zipfile.ZipFile(OUT, 'w', zipfile.ZIP_DEFLATED) as out:
@@ -1993,8 +2046,15 @@ jobs:
                           if n.startswith('kotlin/') or n.startswith('org/jetbrains/'): continue
                           if n in seen: dup += 1; continue
                           seen.add(n); out.writestr(n, z.read(n)); kept += 1
-          print('order:', [os.path.basename(x) for x in jars][:6])
+          print('order:', [os.path.basename(x) for x in jars])
           print('kept=%d dup=%d MB=%.1f' % (kept, dup, os.path.getsize(OUT) / 1048576.0))
+          z = zipfile.ZipFile(OUT)
+          exp = [n for n in z.namelist() if 'exporters' in n and n.endswith('.class')]
+          helpers = [n for n in z.namelist() if 'helpers' in n and 'Writer' in n and n.endswith('.class')]
+          print('exporter classes:', len(exp))
+          print('\n'.join(exp[:40]))
+          print('writer classes:', len(helpers))
+          print('\n'.join(helpers[:20]))
           PY
 
       - name: Build debug APK

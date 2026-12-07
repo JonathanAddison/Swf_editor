@@ -1,4 +1,4 @@
-# اصلاحات Build در FlashForge 1.4.3.2
+# اصلاحات Build در FlashForge 1.4.3.3
 
 این نسخه برای خطاهای گزارش‌شده در لاگ Build آماده شده است.
 
@@ -7,7 +7,7 @@
 - وابستگی `org.apache.commons:commons-compress:1.28.0` به‌صورت صریح در Gradle نگه داشته شده است.
 - import مستقیم `androidx.compose.foundation.layout.weight` حذف شده است؛ `weight` باید از Scope مربوط به Row/Column درون Composable قابل دسترسی باشد.
 - کد استخراج TAR در تبدیل mode به `Int` صریح‌تر شده و `Path.isAbsolute()` را به‌شکل متد فراخوانی می‌کند.
-- کد نسخهٔ برنامه به 1.4.3.2 / versionCode 9 ارتقا یافته است.
+- کد نسخهٔ برنامه به 1.4.3.3 / versionCode 9 ارتقا یافته است.
 
 ## تعارض کلاس‌های تکراری در مخزن موجود
 

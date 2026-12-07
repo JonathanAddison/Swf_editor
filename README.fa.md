@@ -1,4 +1,4 @@
-# FlashForge 1.4.3.2 — میزکار آفلاین ActionScript 3 و SWF
+# FlashForge 1.4.3.3 — میزکار آفلاین ActionScript 3 و SWF
 
 **معماری این نسخه محلی است:** APK شامل FFDec CLI، یک JRE لینوکسی، rootfs دبیان و لانچر native مبتنی بر PRoot است. برای پردازش SWF به VPS، API، نصب Termux جداگانه یا دسترسی root نیاز نیست. فایل‌ها و کدهای SWF از دستگاه خارج نمی‌شوند.
 
@@ -90,3 +90,8 @@ FlashForge APK
 - Docker base image: `debian:trixie-slim` با بستهٔ توزیع Debian یعنی `openjdk-21-jre`؛ مجوز Java مطابق بسته‌بندی OpenJDK در Debian است.
 
 پیش از انتشار عمومی، متن کامل مجوزها و سورس متناظر dependencyهای باینری را کنار APK منتشر کن. فایل `THIRD_PARTY_NOTICES.fa.md` فهرست نسخه‌ها و مسیرهای منبع را ثبت می‌کند.
+
+
+## اصلاحیه 1.4.3.3
+
+- خروجی `rootfs.tar.gz` ابتدا در `/tmp` ساخته می‌شود و پس از اتمام `tar` به `/artifact` منتقل می‌شود. این کار خطای `tar: ./artifact/rootfs.tar.gz: file changed as we read it` را برطرف می‌کند؛ چون فایل خروجی دیگر هنگام پیمایش `/` داخل همان درختی نیست که `tar` می‌خواند.

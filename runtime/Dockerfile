@@ -36,7 +36,8 @@ RUN mkdir -p /artifact \
        --exclude='./run/*' --exclude='./tmp/*' \
        --exclude='./etc/hosts' --exclude='./etc/hostname' --exclude='./etc/resolv.conf' \
        --exclude='./var/cache/apt/archives/*' \
-       -czf /artifact/rootfs.tar.gz -C / . \
+       -czf /tmp/rootfs.tar.gz -C / . \
+    && mv /tmp/rootfs.tar.gz /artifact/rootfs.tar.gz \
     && cp /tmp/rootfs-uncompressed-bytes /artifact/rootfs-uncompressed-bytes
 
 FROM scratch

@@ -1,74 +1,92 @@
-# FlashForge — ویرایشگر AS3 برای SWF
+# FlashForge 1.4.3.2 — میزکار آفلاین ActionScript 3 و SWF
 
-FlashForge یک پروژهٔ اندرویدی برای بازکردن SWF، استخراج ActionScript 3، مرور ساختار کلاس‌ها، جست‌وجوی کد و بازسازی SWF با FFDec است.
+**معماری این نسخه محلی است:** APK شامل FFDec CLI، یک JRE لینوکسی، rootfs دبیان و لانچر native مبتنی بر PRoot است. برای پردازش SWF به VPS، API، نصب Termux جداگانه یا دسترسی root نیاز نیست. فایل‌ها و کدهای SWF از دستگاه خارج نمی‌شوند.
 
-## قابلیت‌های پیاده‌سازی‌شده
+## معماری اجرا
 
-- انتخاب فایل `.swf` از حافظهٔ اندروید و ارسال آن به موتور پردازش
-- استخراج اسکریپت‌ها با FFDec و نگه‌داشتن ساختار `scripts/package/Class.as`
-- درخت پوشه‌ها و فایل‌ها
-- خواندن و ویرایش فایل‌های `.as` و ذخیرهٔ تغییرات روی موتور
-- جست‌وجوی سراسری با حساسیت به حروف بزرگ/کوچک
-- نمایش تعداد تطبیق‌ها، نام فایل، شمارهٔ خط و پیش‌نمایش کد اطراف عبارت
-- فیلتر «Search within results» روی نتایج فعلی
-- «Replace all» فقط روی فایل‌های باقی‌مانده در نتایج/فیلتر فعلی
-- کامپایل دوباره با `-importScript` و ذخیرهٔ SWF جدید روی دستگاه
-- رابط تیره با Jetpack Compose و Material 3
+```text
+FlashForge APK
+├── Kotlin + Jetpack Compose UI
+├── LocalFfdecEngine
+│   ├── Project storage (app-private files)
+│   ├── Safe AS3 editor/search/replace
+│   └── Process supervisor + runtime verifier
+├── Android native libraries (per ABI)
+│   ├── Termux PRoot 5.1.107.104
+│   ├── PRoot loader
+│   ├── libtalloc
+│   └── libandroid-shmem
+└── Bundled Linux rootfs (per ABI)
+    ├── Debian userland
+    ├── Debian OpenJDK 21 JRE (armhf/arm64/amd64)
+    ├── Xvfb + fonts + AWT/X11 dependencies
+    └── JPEXS FFDec 26.6.0 CLI
+```
 
-## معماری مهم
+این راهکار FFDec را به ART/Dalvik تبدیل نمی‌کند؛ یک محیط Linux واقعی و کوچک را داخل sandbox فایل‌های خود اپ اجرا می‌کند. PRoot فقط لایهٔ سازگاری user-space است و sandbox امنیتی مجزا محسوب نمی‌شود؛ پردازهٔ مهمان همان UID و دسترسی‌های Android خود برنامه را دارد. لانچر و loader در `nativeLibraryDir` قرار می‌گیرند و از آنجا اجرا می‌شوند تا با محدودیت W^X اندرویدهای جدید سازگار باشند. محیط میزبان PRoot حداقلی است؛ وابستگی‌های پویا مثل `libproot.so` و کتابخانه‌های همراه با `DT_RUNPATH=$ORIGIN` از همان پوشهٔ `nativeLibraryDir` بارگذاری می‌شوند؛ loader کوچک PRoot عمداً static است و نباید RUNPATH یا وابستگی پویا داشته باشد. هیچ `LD_LIBRARY_PATH` اندرویدی به محیط glibc مهمان نشت نمی‌کند.
 
-FFDec یک ابزار Java دسکتاپی/خط‌فرمانی است؛ این APK عمداً FFDec را داخل خود جا نمی‌دهد. APK رابط کاربری است و با HTTPS به سرویس خصوصی `backend/` وصل می‌شود. سرویس، FFDec واقعی را اجرا می‌کند. این طراحی از تلاش برای اجرای Swing/AWT دسکتاپ روی Android جلوگیری می‌کند.
+نسخهٔ stable FFDec روی `26.6.0` pin شده است. نسخهٔ PRoot روی `5.1.107.104` pin شده است. فایل `.deb` فقط وقتی استخراج می‌شود که نام بسته، نسخه، معماری، مسیر و SHA-256 آن با رکورد همان معماری در `Packages.gz` مخزن Termux مطابقت داشته باشد. این تطبیق به‌همراه HTTPS انجام می‌شود؛ امضای OpenPGP فایل Release به‌صورت مستقل در این workflow verify نمی‌شود و نباید آن را معادل اعتبارسنجی کامل زنجیرهٔ امضای APT دانست. محیط پایهٔ Linux از Debian Trixie و بستهٔ `openjdk-21-jre` استفاده می‌کند؛ این بسته برای معماری `armhf` نیز موجود است و به همین دلیل rootfs سی‌ودو بیتی ARM واقعاً 32-bit ساخته می‌شود. فرمان‌های استخراج و واردسازی با CLI رسمی FFDec هماهنگ شده‌اند: `-export script` و `-importScript`. لانچر از `--link2symlink` و `--sysvipc` برای سازگاری فایل‌سیستم/IPC اندروید و `--kill-on-exit` برای پاک‌سازی پردازه‌های فرزند استفاده می‌کند.
+
+## قابلیت‌ها
+
+- بازکردن SWF از Storage Access Framework و کپی امن آن به فضای خصوصی اپ
+- استخراج واقعی ActionScript با FFDec CLI محلی
+- درخت `scripts/`، پکیج‌ها و کلاس‌ها
+- جست‌وجوی literal در تمام فایل‌های AS3 با پیش‌نمایش خط تطبیق و یک خط قبل/بعد آن
+- فیلتر دوباره روی متن کامل فایل‌های نتایج جست‌وجوی اول
+- Replace All فقط روی فایل‌های نتایج فیلترشده، با staging و rollback در خطای commit
+- ویرایشگر AS3 با جست‌وجو، شمارنده، Previous/Next، Replace Current، Replace All و تشخیص تغییرات ذخیره‌نشده
+- ذخیرهٔ فایل AS3 به‌صورت atomic
+- بازسازی SWF با FFDec و اعتبارسنجی امضای خروجی FWS/CWS/ZWS
+- پردازش سریالی FFDec و محدودیت زمان برای جلوگیری از اجرای هم‌زمان فرمان‌های سنگین
 
 ## ساخت APK با GitHub Actions
 
-1. یک repository خالی در GitHub بساز.
-2. محتویات این پوشه را در ریشهٔ repository قرار بده و روی شاخهٔ `main` push کن.
-3. وارد بخش **Actions** شو و workflow با نام **Build FlashForge APK** را اجرا کن.
-4. بعد از موفقیت، در صفحهٔ اجرای workflow بخش **Artifacts** دو خروجی می‌بینی:
-   - `FlashForge-debug-APK` — APK قابل نصب و مناسب تست.
-   - `FlashForge-release-unsigned` — خروجی release بدون امضای انتشار.
+این پروژه سه APK جدا می‌سازد تا هر APK فقط runtime سازگار با ABI خودش را حمل کند:
 
-ساخت در CI با Gradle 9.8.1، Android SDK 36، AGP 9.3.0، Kotlin 2.5.0 و Compose BOM 2026.12.00 تنظیم شده است. نسخه‌های Gradle و Kotlin/Compose بر اساس نسخه‌های پایدار موجود در تاریخ ۷ دسامبر ۲۰۲۶ انتخاب شده‌اند.
+| Artifact | معماری | دستگاه هدف |
+|---|---|---|
+| `FlashForge-arm32-debug-offline` | `armeabi-v7a` / Termux `arm` / Debian `armhf` | گوشی‌های ARM سی‌ودو بیتی |
+| `FlashForge-arm64-debug-offline` | `arm64-v8a` / Debian `arm64` | گوشی‌های ARM شصت‌وچهار بیتی |
+| `FlashForge-x64-debug-offline` | `x86_64` / Debian `amd64` | شبیه‌سازها و دستگاه‌های Android x86_64 |
 
-## راه‌اندازی موتور FFDec
+1. ZIP پروژه را Extract کن.
+2. محتویات پوشهٔ `flashforge` را در ریشهٔ یک GitHub Repository قرار بده.
+3. روی شاخهٔ `main` Push کن.
+4. از تب **Actions** اجرای `Build FlashForge Offline APKs` را باز کن.
+5. از Artifacts، برای گوشی 32 بیتی خودت دقیقاً `FlashForge-arm32-debug-offline` را دانلود کن؛ فایل‌های `arm64` و `x64` روی گوشی ARM 32-bit نصب/اجرا نمی‌شوند.
 
-به یک سرور Linux با Docker Engine و Docker Compose نیاز داری. دامنه باید به IP سرور اشاره کند و پورت‌های 80 و 443 از بیرون در دسترس باشند تا Caddy گواهی TLS بگیرد.
+در CI، Docker Buildx برای معماری همان APK یک rootfs می‌سازد؛ برای گوشی 32 بیتی، پلتفرم `linux/arm/v7` به Debian `armhf` و Java 21 سی‌ودو بیتی منتهی می‌شود. بسته‌های native از endpoint رسمی CDN مخزن Termux دریافت می‌شوند. سپس اسکریپت `scripts/fetch_termux_native.py` بسته‌های PRoot، `libtalloc` و `libandroid-shmem` را با نسخهٔ دقیق pin‌شده از مخزن رسمی Termux دریافت می‌کند و SHA-256 هر بسته را با فیلد SHA256 در Packages index مخصوص همان معماری تطبیق می‌دهد؛ نسخه و نام فایل نیز pin هستند. این کنترل از دانلود فایل با نام مشابه و معماری اشتباه جلوگیری می‌کند. runtime به assets و jniLibs همان flavor اضافه شده و بعد APK ساخته می‌شود.
 
-```bash
-cd backend
-cp .env.example .env
-openssl rand -hex 32
-```
+**نیازمندی SDK برای کامپایل:** این نسخه برای هماهنگی با نسخه‌های Compose/AndroidX فعلی روی `compileSdk 37.1` ساخته می‌شود و Workflow دقیقاً `platforms;android-37.1` و `build-tools;36.0.0` (نسخهٔ پیش‌فرض AGP 9.3) را نصب می‌کند. `targetSdk` همچنان 35 و `minSdk` همچنان 26 است؛ بالا بردن compileSdk به معنی حذف پشتیبانی گوشی‌های قدیمی نیست.
 
-خروجی `openssl rand` را به‌عنوان `API_KEY` در فایل `.env` قرار بده و `DOMAIN` را با دامنهٔ خودت عوض کن. سپس:
+**ساخت دستی صرفاً با `gradle assemble` کامل نیست:** ابتدا باید rootfs، manifest و native libraries همان flavor ساخته شوند. فایل workflow این مرحله‌ها را خودکار انجام می‌دهد.
 
-```bash
-docker compose up -d --build
-```
+## اجرای اولین‌بار و فضای ذخیره‌سازی
 
-پس از بالا آمدن سرویس، آدرس سلامت موتور باید این باشد:
+- برنامه در اولین اجرا rootfs بسته‌بندی‌شده را در `filesDir` استخراج و hash آن را با manifest بررسی می‌کند. marker نصب، نسخه و SHA-256 را با هم ثبت می‌کند؛ بنابراین تغییر محتوای rootfs حتی با ثابت‌ماندن رشتهٔ نسخه نیز باعث به‌روزرسانی می‌شود. فعال‌سازی rootfs جدید به‌صورت مرحله‌ای انجام می‌شود تا نسخهٔ قبلی پیش از موفقیت جایگزینی حذف نشود.
+- حجم APK به rootfs همان معماری وابسته است. برنامه اندازهٔ فشرده و اندازهٔ بازشدهٔ rootfs را از manifest می‌خواند و پیش از نصب، فضای موردنیاز واقعی، نسخهٔ runtime قبلی هنگام به‌روزرسانی، و 160 MiB فضای امن را محاسبه می‌کند؛ بنابراین عدد ثابت و گمراه‌کننده‌ای برای همهٔ گوشی‌ها فرض نشده است.
+- استخراج اولیهٔ runtime ممکن است چند دقیقه طول بکشد. پس از نصب و استخراج، عملیات SWF بدون اینترنت انجام می‌شود.
+- پروژه‌ها در پوشهٔ خصوصی اپ نگه‌داری می‌شوند؛ حذف داده‌های اپ، پروژه‌های محلی را هم پاک می‌کند.
+- اندازهٔ SWF ورودی حداکثر 100 MiB و اندازهٔ هر فایل AS3 برای ویرایش متنی حداکثر 3 MiB است.
 
-```text
-https://YOUR_DOMAIN/health
-```
+## محدودهٔ پشتیبانی و ریسک‌های فنی
 
-در APK روی آیکون Settings بزن و این دو مقدار را وارد کن:
+- سه flavor مستقل `armeabi-v7a`، `arm64-v8a` و `x86_64` ساخته می‌شود. در flavor سی‌ودو بیتی، PRoot از بستهٔ Termux با معماری `arm`، rootfs از Debian `armhf` و OpenJDK 21 سی‌ودو بیتی ساخته می‌شود. CI کلاس ELF32، ماشین ARM، linker برابر `/system/bin/linker`، وابستگی‌ها و حداقل هم‌ترازی 4 KiB را کنترل می‌کند. برای ABIهای 64 بیتی هم کنترل ELF64 و هم‌ترازی 16 KiB حفظ می‌شود.
+- PRoot نسبت به `chroot` واقعی syscallها را ترجمه می‌کند؛ سرعت و سازگاری آن می‌تواند روی دستگاه‌ها/نسخه‌های Android متفاوت باشد. runtime روی emulator یا گوشی واقعی باید smoke-test شود.
+- FFDec هنگام Import اسکریپت‌های AS3 را با compiler خودش بازسازی می‌کند. بعضی SWFها به `playerglobal`, AIR SDK، کلاس‌های خارجی، کتابخانه‌های ناقص یا الگوهای کد خاص وابسته‌اند؛ بنابراین هر فایل decompileشده الزاماً بدون خطا دوباره کامپایل نمی‌شود.
+- PRoot ابزار امنیتی برای اجرای کد غیرقابل‌اعتماد نیست. FFDec و Linux userland از همان sandbox/UID برنامه استفاده می‌کنند. فایل‌های SWF ناشناس را با احتیاط باز کن.
+- اگر runtime start نشد، متن کامل خطا را از برنامه کپی کن؛ خطای loader، ABI، نبود فضای خالی، یا کتابخانهٔ native باید جداگانه بررسی شود.
 
-- **Engine HTTPS URL:** `https://YOUR_DOMAIN`
-- **API key:** همان مقدار `API_KEY` در فایل `.env`
+## تست و سطح اطمینان
 
-موتور FFDec فقط در شبکهٔ داخلی Docker در دسترس است و Caddy نقطهٔ ورود HTTPS را فراهم می‌کند. پوشهٔ داده‌ها در volume دائمی Docker نگه‌داری می‌شود.
+تست‌های unit برای عملیات متنی و جست‌وجوی literal حفظ شده‌اند. Workflow همچنین وجود فایل‌های runtime در APK و معماری ELF را بررسی می‌کند. **ساخت CI و آزمون واقعی روی چند مدل گوشی در این محیط اجرا نشده است**؛ بنابراین صحت نهایی اجرای PRoot و FFDec روی دستگاه کاربر هنوز نیاز به تأیید روی گوشی/شبیه‌ساز دارد. این پروژه عمداً «کاملاً تست‌شده روی گوشی» ادعا نمی‌کند.
 
-## نکات فنی و محدودیت‌ها
+## مجوزها و منابع شخص ثالث
 
-- استخراج و Import با دستورهای رسمی FFDec انجام می‌شود: `-export script` و `-importScript`.
-- Import گروهی AS3 از فایل‌های `.as` استفاده می‌کند و پوشهٔ ورودی باید حاوی زیرپوشهٔ `scripts` باشد؛ پروژه دقیقاً ساختار خروجی FFDec را نگه می‌دارد.
-- کامپایل مجدد از SWF اولیه شروع می‌شود؛ بنابراین buildهای تکراری تغییرات قبلی را دوباره روی خروجی قبلی سوار نمی‌کنند.
-- ویرایشگر فعلی یک ویرایشگر متنی AS3 است، نه IDE کامل دارای parser، autocomplete یا debugger.
-- پشتیبانی FFDec از واردکردن اسکریپت AS3 در مستندات آن Experimental توصیف شده؛ خطاهای کامپایل را باید از پاسخ موتور بررسی کرد.
-- حداکثر حجم آپلود پیش‌فرض 100 MiB است و پردازش هر عملیات تا 600 ثانیه محدود شده است. این مقادیر در `compose.yml` قابل تغییرند.
-- برای SWFهای ناشناخته یا حساس، از نسخهٔ پشتیبان استفاده کن. موتور ورودی باینری را پردازش می‌کند؛ آن را بدون HTTPS، API key قوی و محدودیت منابع روی اینترنت منتشر نکن.
+- JPEXS FFDec: رابط/برنامه و کتابخانه‌ها مجوزهای upstream خود را دارند؛ فایل‌های LICENSE و شرایط توزیع باید همراه نسخهٔ منتشرشده نگه داشته شوند. منبع: `https://github.com/jindrapetrik/jpexs-decompiler`
+- Termux PRoot: GPL-2.0؛ منبع: `https://github.com/termux/proot`
+- Termux `libtalloc` و `libandroid-shmem`: مجوزهای upstream متناظر؛ منابع در `https://github.com/termux/termux-packages` و مخازن upstream آن‌ها.
+- Docker base image: `debian:trixie-slim` با بستهٔ توزیع Debian یعنی `openjdk-21-jre`؛ مجوز Java مطابق بسته‌بندی OpenJDK در Debian است.
 
-## لایسنس
-
-FFDec / JPEXS Free Flash Decompiler با GPL-3.0 منتشر می‌شود. این پروژه آن را در APK بسته‌بندی نمی‌کند؛ Dockerfile نسخهٔ رسمی FFDec را برای سرویس backend دریافت می‌کند. هنگام انتشار یا تغییر تصویر Docker، شرایط GPL-3.0 و فایل‌های مجوز upstream را رعایت کن.
+پیش از انتشار عمومی، متن کامل مجوزها و سورس متناظر dependencyهای باینری را کنار APK منتشر کن. فایل `THIRD_PARTY_NOTICES.fa.md` فهرست نسخه‌ها و مسیرهای منبع را ثبت می‌کند.

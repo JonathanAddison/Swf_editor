@@ -1,13 +1,13 @@
 # Architecture-matched Debian rootfs for local FFDec execution under Android PRoot.
 # Build platforms: linux/arm/v7 (armhf), linux/arm64, linux/amd64.
-FROM --platform=$TARGETPLATFORM debian:trixie-slim AS runtime
+FROM debian:trixie-slim AS runtime
 ARG FFDEC_VERSION=26.6.0
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl unzip xauth xvfb \
       openjdk-21-jre \
       fontconfig fonts-dejavu-core libfreetype6 libfontconfig1 \
-      libasound2t64 libcups2t64 libxt6 libxrandr2 libxfixes3 libxcursor1 libxinerama1 \
+      libasound2t64 libcups2t64 libxt6t64 libxrandr2 libxfixes3 libxcursor1 libxinerama1 \
       libxrender1 libxtst6 libxi6 libxext6 libx11-6 \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*
 # Keep a stable path used by the Android-side process supervisor across Debian ABIs.

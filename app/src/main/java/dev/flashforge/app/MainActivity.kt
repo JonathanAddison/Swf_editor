@@ -1,8 +1,8 @@
 package dev.flashforge.app
 
-import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import java.io.File
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -19,11 +19,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.weight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,7 +31,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.InsertDriveFile
@@ -65,6 +62,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -79,7 +77,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -107,64 +106,89 @@ private enum class WorkspaceTab(val label: String) { TREE("Tree"), SEARCH("Searc
 @Composable
 private fun FlashForgeApp() {
     val context = LocalContext.current
-    val prefs = remember { context.getSharedPreferences("flashforge", Context.MODE_PRIVATE) }
+    val localEngine = remember(context) { LocalFfdecEngine(context) }
     val scope = rememberCoroutineScope()
 
-    var baseUrl by remember { mutableStateOf(prefs.getString("base_url", "") ?: "") }
-    var apiKey by remember { mutableStateOf(prefs.getString("api_key", "") ?: "") }
+    var runtimeReady by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var projectId by remember { mutableStateOf("") }
     var projectName by remember { mutableStateOf("") }
     var rootNode by remember { mutableStateOf<TreeNode?>(null) }
     var activeTab by remember { mutableStateOf(WorkspaceTab.TREE) }
     var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("Connect an FFDec engine to begin") }
+    var status by remember { mutableStateOf("Preparing the bundled FFDec runtime…") }
     var error by remember { mutableStateOf("") }
     var selectedPath by remember { mutableStateOf("") }
     var editorText by remember { mutableStateOf("") }
+    var savedEditorText by remember { mutableStateOf("") }
+    var editorFindQuery by remember { mutableStateOf("") }
     var dirty by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var resultFilter by remember { mutableStateOf("") }
+    var appliedResultFilter by remember { mutableStateOf("") }
     var replacement by remember { mutableStateOf("") }
     var caseSensitive by remember { mutableStateOf(false) }
     var searchResults by remember { mutableStateOf(emptyList<SearchHit>()) }
+    var executedSearchQuery by remember { mutableStateOf("") }
+    var executedSearchCaseSensitive by remember { mutableStateOf(false) }
+    var visibleSearchResults by remember { mutableStateOf(emptyList<SearchHit>()) }
     var searchFilesCount by remember { mutableStateOf(0) }
     var searchMatchesCount by remember { mutableStateOf(0) }
-    var pendingSwf by remember { mutableStateOf<ByteArray?>(null) }
-
-    fun client(): ApiClient {
-        require(baseUrl.startsWith("https://")) { "Use a secure HTTPS engine URL" }
-        require(apiKey.length >= 20) { "Set the engine API key in Settings" }
-        return ApiClient(baseUrl, apiKey)
-    }
+    var pendingSwfFile by remember { mutableStateOf<File?>(null) }
 
     fun reportFailure(t: Throwable) {
         error = t.message ?: "Unknown error"
         status = "Action failed"
     }
 
+    LaunchedEffect(Unit) {
+        busy = true
+        status = "Installing and verifying the bundled offline FFDec runtime…"
+        try {
+            status = withContext(Dispatchers.IO) { localEngine.ensureReady() }
+            runtimeReady = true
+        } catch (t: Throwable) {
+            reportFailure(t)
+        } finally {
+            busy = false
+        }
+    }
+
     val openSwf = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) {
+        if (uri != null && !runtimeReady) {
+            error = "The local FFDec runtime is still initializing or failed its startup check. Open Runtime Status first."
+        } else if (uri != null && busy) {
+            error = "Wait for the current operation to finish before opening another SWF."
+        } else if (uri != null && dirty) {
+            error = "Save the open AS3 file before opening another SWF project."
+        } else if (uri != null) {
             scope.launch {
                 busy = true
                 error = ""
-                status = "Uploading SWF and decompiling ActionScript…"
+                status = "Opening SWF with the bundled local FFDec engine…"
                 try {
-                    val bytes = withContext(Dispatchers.IO) {
-                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                            ?: throw IllegalStateException("Unable to read selected file")
-                    }
                     val name = displayName(context, uri)
-                    val result = withContext(Dispatchers.IO) { client().uploadSwf(name, bytes) }
-                    projectId = result.getString("project_id")
-                    projectName = result.optString("name", name)
-                    rootNode = withContext(Dispatchers.IO) { client().loadTree(projectId) }
+                    check(runtimeReady) { "The bundled local FFDec runtime is not ready yet" }
+                    val result = withContext(Dispatchers.IO) { localEngine.openProject(uri, name) }
+                    projectId = result.id
+                    projectName = result.name
+                    rootNode = result.tree
                     selectedPath = ""
                     editorText = ""
+                    savedEditorText = ""
                     dirty = false
                     searchResults = emptyList()
+                    visibleSearchResults = emptyList()
+                    executedSearchQuery = ""
+                    executedSearchCaseSensitive = false
+                    searchFilesCount = 0
+                    searchMatchesCount = 0
+                    searchQuery = ""
+                    resultFilter = ""
+                    appliedResultFilter = ""
+                    editorFindQuery = ""
                     activeTab = WorkspaceTab.TREE
-                    status = "${result.optInt("script_files")} ActionScript files indexed"
+                    status = "${result.scriptFiles} ActionScript files indexed · on-device"
                 } catch (t: Throwable) { reportFailure(t) }
                 finally { busy = false }
             }
@@ -172,22 +196,34 @@ private fun FlashForgeApp() {
     }
 
     val saveSwf = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-shockwave-flash")) { uri: Uri? ->
-        val bytes = pendingSwf
-        if (uri != null && bytes != null) {
+        val builtFile = pendingSwfFile
+        if (uri != null && builtFile != null) {
             scope.launch {
                 try {
                     withContext(Dispatchers.IO) {
-                        context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                            ?: throw IllegalStateException("Unable to write output file")
+                        val output = context.contentResolver.openOutputStream(uri)
+                            ?: throw IllegalStateException("Android could not create the output document")
+                        output.buffered().use { stream ->
+                            builtFile.inputStream().buffered().use { input ->
+                                input.copyTo(stream, 64 * 1024)
+                            }
+                        }
                     }
                     status = "Rebuilt SWF saved successfully"
                 } catch (t: Throwable) { reportFailure(t) }
+                finally {
+                    builtFile.delete()
+                    pendingSwfFile = null
+                }
             }
+        } else {
+            builtFile?.delete()
+            pendingSwfFile = null
         }
-        pendingSwf = null
     }
 
     fun openSource(path: String) {
+        if (busy) return
         if (dirty) {
             error = "Save or discard the current editor changes before opening another file."
             return
@@ -195,7 +231,9 @@ private fun FlashForgeApp() {
         scope.launch {
             busy = true
             try {
-                editorText = withContext(Dispatchers.IO) { client().readFile(projectId, path) }
+                val loadedText = withContext(Dispatchers.IO) { localEngine.readFile(projectId, path) }
+                editorText = loadedText
+                savedEditorText = loadedText
                 selectedPath = path
                 dirty = false
                 activeTab = WorkspaceTab.EDITOR
@@ -205,73 +243,169 @@ private fun FlashForgeApp() {
     }
 
     fun saveCurrentFile() {
-        if (projectId.isBlank() || selectedPath.isBlank()) return
+        if (busy || projectId.isBlank() || selectedPath.isBlank() || !dirty) return
+        // Capture an immutable snapshot. If the user edits again while the request is in
+        // flight, do not mark those newer edits as saved when this older snapshot returns.
+        val pathSnapshot = selectedPath
+        val contentSnapshot = editorText
         scope.launch {
             busy = true
             try {
-                withContext(Dispatchers.IO) { client().saveFile(projectId, selectedPath, editorText) }
-                dirty = false
-                status = "Saved ${selectedPath.substringAfterLast('/')}"
+                withContext(Dispatchers.IO) {
+                    localEngine.saveFile(projectId, pathSnapshot, contentSnapshot)
+                }
+                if (selectedPath == pathSnapshot) {
+                    savedEditorText = contentSnapshot
+                    dirty = editorText != savedEditorText
+                }
+                status = if (dirty) {
+                    "Saved earlier version · newer edits remain unsaved"
+                } else {
+                    "Saved ${pathSnapshot.substringAfterLast('/')}"
+                }
             } catch (t: Throwable) { reportFailure(t) }
             finally { busy = false }
         }
     }
 
     fun runSearch() {
+        if (busy) return
+        if (dirty) {
+            error = "Save the open AS3 file before searching the whole project."
+            return
+        }
         if (searchQuery.isBlank() || projectId.isBlank()) return
+        val querySnapshot = searchQuery
+        val caseSnapshot = caseSensitive
         scope.launch {
             busy = true
             try {
-                val result = withContext(Dispatchers.IO) { client().search(projectId, searchQuery, caseSensitive) }
+                val result = withContext(Dispatchers.IO) { localEngine.search(projectId, querySnapshot, caseSnapshot) }
                 searchResults = result.results
+                executedSearchQuery = querySnapshot
+                executedSearchCaseSensitive = caseSnapshot
+                visibleSearchResults = result.results
                 searchFilesCount = result.files
                 searchMatchesCount = result.totalMatches
                 resultFilter = ""
+                appliedResultFilter = ""
                 status = "${result.totalMatches} matches across ${result.files} files"
             } catch (t: Throwable) { reportFailure(t) }
             finally { busy = false }
         }
     }
 
+    fun filterSearchResults() {
+        if (busy) return
+        if (searchQuery != executedSearchQuery || caseSensitive != executedSearchCaseSensitive) {
+            error = "Run the main Search again because its query or case setting has changed."
+            return
+        }
+        if (projectId.isBlank() || searchResults.isEmpty()) return
+        if (resultFilter.isBlank()) {
+            visibleSearchResults = searchResults
+            appliedResultFilter = ""
+            return
+        }
+        val paths = searchResults.map { it.path }
+        val filterSnapshot = resultFilter
+        val caseSnapshot = caseSensitive
+        scope.launch {
+            busy = true
+            try {
+                val narrowed = withContext(Dispatchers.IO) {
+                    localEngine.searchWithinResults(projectId, filterSnapshot, paths, caseSnapshot)
+                }
+                visibleSearchResults = narrowed.results
+                appliedResultFilter = filterSnapshot
+                status = "${narrowed.totalMatches} filter matches across ${narrowed.files} original result files"
+            } catch (t: Throwable) { reportFailure(t) }
+            finally { busy = false }
+        }
+    }
+
     fun replaceSearchResults() {
+        if (busy) return
+        if (searchQuery != executedSearchQuery || caseSensitive != executedSearchCaseSensitive) {
+            error = "Run the main Search again before replacing; the search query or case setting changed."
+            return
+        }
+        if (resultFilter != appliedResultFilter) {
+            error = "Apply the current Search within results filter before Replace All."
+            return
+        }
         if (dirty) {
             error = "Save the open AS3 file before running Replace All."
             return
         }
-        val visiblePaths = searchResults.filter {
-            resultFilter.isBlank() || it.path.contains(resultFilter, true) || it.previews.any { p -> p.text.contains(resultFilter, true) }
-        }.map { it.path }
-        if (visiblePaths.isEmpty() || searchQuery.isBlank()) return
+        val visiblePaths = visibleSearchResults.map { it.path }
+        val appliedQuery = executedSearchQuery
+        val appliedCaseSensitive = executedSearchCaseSensitive
+        val replacementSnapshot = replacement
+        if (visiblePaths.isEmpty() || appliedQuery.isBlank()) return
         scope.launch {
             busy = true
             try {
                 val result = withContext(Dispatchers.IO) {
-                    client().replaceInResults(projectId, searchQuery, replacement, visiblePaths, caseSensitive)
+                    localEngine.replaceInResults(projectId, appliedQuery, replacementSnapshot, visiblePaths, appliedCaseSensitive)
                 }
-                status = "Replaced ${result.optInt("replacements")} occurrence(s) in ${result.optInt("changed_files")} file(s)"
-                val refreshed = withContext(Dispatchers.IO) { client().loadTree(projectId) }
+                status = "Replaced ${result.replacements} occurrence(s) in ${result.changedFiles} file(s)"
+                val refreshed = withContext(Dispatchers.IO) { localEngine.loadTree(projectId) }
                 rootNode = refreshed
                 if (selectedPath in visiblePaths && selectedPath.isNotBlank()) {
-                    editorText = withContext(Dispatchers.IO) { client().readFile(projectId, selectedPath) }
+                    val refreshedEditor = withContext(Dispatchers.IO) {
+                        localEngine.readFile(projectId, selectedPath)
+                    }
+                    editorText = refreshedEditor
+                    savedEditorText = refreshedEditor
+                    dirty = false
                 }
-                runSearch()
+                resultFilter = ""
+                appliedResultFilter = ""
+                val refreshedSearch = withContext(Dispatchers.IO) {
+                    localEngine.search(projectId, appliedQuery, appliedCaseSensitive)
+                }
+                searchResults = refreshedSearch.results
+                visibleSearchResults = refreshedSearch.results
+                searchFilesCount = refreshedSearch.files
+                searchMatchesCount = refreshedSearch.totalMatches
             } catch (t: Throwable) { reportFailure(t) }
             finally { busy = false }
         }
     }
 
     fun buildProject() {
+        if (busy) return
         if (dirty) {
             error = "Save the open AS3 file before rebuilding the SWF."
             return
         }
         scope.launch {
             busy = true
-            status = "FFDec is recompiling scripts into a new SWF…"
+            status = "Rebuilding SWF with local FFDec…"
             try {
-                pendingSwf = withContext(Dispatchers.IO) { client().buildSwf(projectId) }
-                status = "Build complete · ${pendingSwf?.size?.div(1024)} KB ready to export"
-                saveSwf.launch("${projectName.substringBeforeLast('.', projectName)}_rebuilt.swf")
+                pendingSwfFile?.delete()
+                val outputFile = withContext(Dispatchers.IO) { localEngine.buildSwf(projectId) }
+                try {
+                    val byteCount = outputFile.length()
+                    val signature = withContext(Dispatchers.IO) {
+                        outputFile.inputStream().use { input ->
+                            ByteArray(3).also { header ->
+                                if (input.read(header) != 3) throw IllegalStateException("Truncated SWF output")
+                            }
+                        }
+                    }
+                    if (!signature.contentEquals(byteArrayOf('F'.code.toByte(), 'W'.code.toByte(), 'S'.code.toByte())) &&
+                        !signature.contentEquals(byteArrayOf('C'.code.toByte(), 'W'.code.toByte(), 'S'.code.toByte())) &&
+                        !signature.contentEquals(byteArrayOf('Z'.code.toByte(), 'W'.code.toByte(), 'S'.code.toByte()))
+                    ) throw IllegalStateException("The engine returned an invalid SWF file")
+                    pendingSwfFile = outputFile
+                    status = "Build complete · ${byteCount / 1024} KB ready to export"
+                    saveSwf.launch("${projectName.substringBeforeLast('.', projectName)}_rebuilt.swf")
+                } catch (t: Throwable) {
+                    outputFile.delete()
+                    throw t
+                }
             } catch (t: Throwable) { reportFailure(t) }
             finally { busy = false }
         }
@@ -326,23 +460,23 @@ private fun FlashForgeApp() {
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text("FLASHFORGE", fontWeight = FontWeight.Black, letterSpacing = 2.sp, fontSize = 18.sp)
-                        Text("AS3 WORKBENCH  /  FFDEC ENGINE", color = Muted, fontSize = 9.sp, letterSpacing = 1.2.sp)
+                        Text("AS3 WORKBENCH  /  EMBEDDED OFFLINE ENGINE", color = Muted, fontSize = 9.sp, letterSpacing = 1.0.sp)
                     }
-                    Surface(shape = CircleShape, color = if (baseUrl.startsWith("https://") && apiKey.length >= 20) Color(0xFF173D3A) else Panel2) {
+                    Surface(shape = CircleShape, color = if (runtimeReady) Color(0xFF173D3A) else Panel2) {
                         Row(Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(7.dp).clip(CircleShape).background(if (baseUrl.startsWith("https://") && apiKey.length >= 20) Mint else Muted))
+                            Box(Modifier.size(7.dp).clip(CircleShape).background(if (runtimeReady) Mint else Muted))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (baseUrl.startsWith("https://") && apiKey.length >= 20) "CONFIGURED" else "OFFLINE", fontSize = 9.sp, color = Muted, fontWeight = FontWeight.Bold)
+                            Text(if (runtimeReady) "LOCAL READY" else "INITIALIZING", fontSize = 9.sp, color = Muted, fontWeight = FontWeight.Bold)
                         }
                     }
-                    IconButton(onClick = { showSettings = true }) { Icon(Icons.Filled.Settings, "Engine settings", tint = Muted) }
+                    IconButton(onClick = { showSettings = true }) { Icon(Icons.Filled.Settings, "Local runtime status", tint = Muted) }
                 }
 
                 ProjectBanner(
                     projectName = projectName,
                     status = status,
                     hasProject = projectId.isNotBlank(),
-                    onOpen = { openSwf.launch(arrayOf("*/*")) },
+                    onOpen = { if (runtimeReady) openSwf.launch(arrayOf("*/*")) else showSettings = true },
                     busy = busy,
                 )
 
@@ -357,7 +491,7 @@ private fun FlashForgeApp() {
 
                 if (projectId.isBlank()) {
                     WelcomePanel(
-                        onOpen = { openSwf.launch(arrayOf("*/*")) },
+                        onOpen = { if (runtimeReady) openSwf.launch(arrayOf("*/*")) else showSettings = true },
                         onSettings = { showSettings = true },
                     )
                 } else {
@@ -367,12 +501,14 @@ private fun FlashForgeApp() {
                             query = searchQuery,
                             onQuery = { searchQuery = it },
                             resultFilter = resultFilter,
+                            appliedResultFilter = appliedResultFilter,
                             onResultFilter = { resultFilter = it },
+                            onFilterResults = ::filterSearchResults,
                             replacement = replacement,
                             onReplacement = { replacement = it },
                             caseSensitive = caseSensitive,
                             onCaseSensitive = { caseSensitive = it },
-                            hits = searchResults,
+                            hits = visibleSearchResults,
                             filesCount = searchFilesCount,
                             matchesCount = searchMatchesCount,
                             onSearch = ::runSearch,
@@ -383,7 +519,9 @@ private fun FlashForgeApp() {
                             path = selectedPath,
                             content = editorText,
                             dirty = dirty,
-                            onContent = { editorText = it; dirty = true },
+                            findQuery = editorFindQuery,
+                            onFindQuery = { editorFindQuery = it },
+                            onContent = { editorText = it; dirty = it != savedEditorText },
                             onSave = ::saveCurrentFile,
                         )
                         WorkspaceTab.BUILD -> BuildPanel(
@@ -413,34 +551,29 @@ private fun FlashForgeApp() {
             AlertDialog(
                 onDismissRequest = { showSettings = false },
                 containerColor = Panel,
-                title = { Text("FFDec Engine", fontWeight = FontWeight.Bold) },
+                title = { Text("Embedded FFDec Runtime", fontWeight = FontWeight.Bold) },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Text("The APK is the editor. FFDec runs on your private engine host.", color = Muted, fontSize = 12.sp)
-                        OutlinedTextField(
-                            value = baseUrl,
-                            onValueChange = { baseUrl = it },
-                            label = { Text("Engine HTTPS URL") },
-                            placeholder = { Text("https://flashforge.example.com") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedTextField(
-                            value = apiKey,
-                            onValueChange = { apiKey = it },
-                            label = { Text("API key") },
-                            visualTransformation = PasswordVisualTransformation(),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("All SWF parsing, AS3 export, editing and rebuild operations run locally inside this app. No VPS, browser login, root access or separate Termux installation is required.", color = Muted, fontSize = 12.sp)
+                        Text("Runtime stack", color = Cyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text("• Termux PRoot 5.1.107.104\n• Debian Trixie Linux userland\n• Debian OpenJDK 21 JRE (ARM32/ARM64/x64)\n• JPEXS FFDec 26.6.0 CLI\n• Local app-private project storage", color = Color(0xFFD2DEEF), fontSize = 11.sp, lineHeight = 17.sp)
+                        Text(if (runtimeReady) "Runtime check: successful" else "Runtime check: not ready", color = if (runtimeReady) Mint else Color(0xFFFFC07A), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Text("The Linux userland is a compatibility layer running with this app's Android UID; it is not a security sandbox. First launch unpacks the bundled runtime and needs additional free storage.", color = Muted, fontSize = 10.sp)
                     }
                 },
                 confirmButton = {
-                    Button(onClick = {
-                        prefs.edit().putString("base_url", baseUrl.trim()).putString("api_key", apiKey).apply()
+                    Button(enabled = !busy, onClick = {
                         showSettings = false
-                        status = "Engine connection settings saved"
-                    }) { Text("Save settings") }
+                        scope.launch {
+                            busy = true
+                            try {
+                                status = withContext(Dispatchers.IO) { localEngine.ensureReady() }
+                                runtimeReady = true
+                                error = ""
+                            } catch (t: Throwable) { reportFailure(t); runtimeReady = false }
+                            finally { busy = false }
+                        }
+                    }) { Text("Verify local runtime") }
                 },
                 dismissButton = { TextButton(onClick = { showSettings = false }) { Text("Cancel") } },
             )
@@ -498,7 +631,7 @@ private fun WelcomePanel(onOpen: () -> Unit, onSettings: () -> Unit) {
         FeatureCard(Icons.Filled.Search, "Deep code search", "Preview matching lines, filter results and replace across selected results.", Violet)
         FeatureCard(Icons.Filled.Build, "FFDec rebuild", "Re-import edited scripts and export a rebuilt SWF.", Mint)
         OutlinedButton(onClick = onSettings, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
-            Icon(Icons.Filled.Tune, null, modifier = Modifier.size(17.dp)); Spacer(Modifier.width(8.dp)); Text("Configure FFDec engine")
+            Icon(Icons.Filled.Tune, null, modifier = Modifier.size(17.dp)); Spacer(Modifier.width(8.dp)); Text("Local runtime status")
         }
     }
 }
@@ -568,7 +701,9 @@ private fun SearchPanel(
     query: String,
     onQuery: (String) -> Unit,
     resultFilter: String,
+    appliedResultFilter: String,
     onResultFilter: (String) -> Unit,
+    onFilterResults: () -> Unit,
     replacement: String,
     onReplacement: (String) -> Unit,
     caseSensitive: Boolean,
@@ -580,9 +715,7 @@ private fun SearchPanel(
     onReplace: () -> Unit,
     onOpen: (String) -> Unit,
 ) {
-    val visible = hits.filter {
-        resultFilter.isBlank() || it.path.contains(resultFilter, true) || it.previews.any { p -> p.text.contains(resultFilter, true) }
-    }
+    val visible = hits
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         SectionHeading("CODE INTELLIGENCE", "Search across ActionScript")
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -598,16 +731,22 @@ private fun SearchPanel(
             Checkbox(checked = caseSensitive, onCheckedChange = onCaseSensitive)
             Text("Case sensitive", color = Muted, fontSize = 11.sp)
             Spacer(Modifier.weight(1f))
-            if (hits.isNotEmpty()) Text("$matchesCount hits · $filesCount files", color = Cyan, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            if (filesCount > 0) Text("$matchesCount original hits · $filesCount files", color = Cyan, fontSize = 10.sp, fontWeight = FontWeight.Bold)
         }
-        AnimatedVisibility(visible = hits.isNotEmpty()) {
+        AnimatedVisibility(visible = filesCount > 0) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = resultFilter, onValueChange = onResultFilter,
-                    modifier = Modifier.fillMaxWidth(), singleLine = true,
-                    label = { Text("Search within results") },
-                    leadingIcon = { Icon(Icons.Filled.Tune, null, tint = Violet) },
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = resultFilter, onValueChange = onResultFilter,
+                        modifier = Modifier.weight(1f), singleLine = true,
+                        label = { Text("Search inside matched files") },
+                        leadingIcon = { Icon(Icons.Filled.Tune, null, tint = Violet) },
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = onFilterResults, enabled = resultFilter != appliedResultFilter || hits.isNotEmpty()) {
+                        Text("Filter")
+                    }
+                }
                 Text("REPLACE IN VISIBLE RESULTS", color = Muted, fontSize = 9.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Bold)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(value = replacement, onValueChange = onReplacement, modifier = Modifier.weight(1f), singleLine = true, label = { Text("Replace with") })
@@ -616,13 +755,13 @@ private fun SearchPanel(
                         Text("Replace all", fontSize = 11.sp)
                     }
                 }
-                Text("${visible.size} result file(s) shown · replacement runs only in these files", color = Muted, fontSize = 10.sp)
+                Text("${visible.size} narrowed file(s) · Replace All uses the executed main search term in these files", color = Muted, fontSize = 10.sp)
             }
         }
-        if (hits.isEmpty()) {
+        if (filesCount == 0) {
             EmptyState("Search results will appear here", "Try a class name, method, string or API identifier.")
         } else if (visible.isEmpty()) {
-            EmptyState("No result matches this filter")
+            EmptyState("No result matches this filter", "Clear the secondary filter or change its query, then press Filter again.")
         } else {
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(9.dp)) {
                 visible.forEach { hit ->
@@ -661,34 +800,190 @@ private fun SearchResultCard(hit: SearchHit, onOpen: (String) -> Unit) {
 }
 
 @Composable
-private fun EditorPanel(path: String, content: String, dirty: Boolean, onContent: (String) -> Unit, onSave: () -> Unit) {
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        SectionHeading("SOURCE EDITOR", "${path.substringAfterLast('/').ifBlank { "No file selected" }}${if (dirty) "  •  unsaved" else ""}")
+private fun EditorPanel(
+    path: String,
+    content: String,
+    dirty: Boolean,
+    findQuery: String,
+    onFindQuery: (String) -> Unit,
+    onContent: (String) -> Unit,
+    onSave: () -> Unit,
+) {
+    var editorValue by remember(path) { mutableStateOf(TextFieldValue(content)) }
+    var replacement by remember(path) { mutableStateOf("") }
+    var editorCaseSensitive by remember(path) { mutableStateOf(false) }
+    var activeMatchIndex by remember(path) { mutableStateOf(0) }
+
+    // Keep the local selection-aware TextFieldValue in sync with changes made outside
+    // this editor (for example, global Replace All refreshing the open source file).
+    LaunchedEffect(path, content) {
+        if (editorValue.text != content) {
+            editorValue = TextFieldValue(content)
+            activeMatchIndex = 0
+        }
+    }
+
+    val matches = remember(content, findQuery, editorCaseSensitive) {
+        As3TextOps.findMatches(content, findQuery, editorCaseSensitive)
+            .map { TextRange(it.start, it.end) }
+    }
+    val safeMatchIndex = if (matches.isEmpty()) 0 else activeMatchIndex.coerceIn(0, matches.lastIndex)
+    val currentMatch = matches.getOrNull(safeMatchIndex)
+
+    fun selectMatch(index: Int) {
+        if (matches.isEmpty()) return
+        val normalized = ((index % matches.size) + matches.size) % matches.size
+        activeMatchIndex = normalized
+        val range = matches[normalized]
+        editorValue = editorValue.copy(selection = range)
+    }
+
+    fun replaceCurrent() {
+        val range = currentMatch ?: return
+        val updated = As3TextOps.replaceOne(
+            content,
+            As3TextMatch(range.start, range.end),
+            replacement,
+        )
+        editorValue = TextFieldValue(
+            updated,
+            selection = TextRange((range.start + replacement.length).coerceAtMost(updated.length)),
+        )
+        onContent(updated)
+        activeMatchIndex = safeMatchIndex.coerceAtMost((matches.size - 2).coerceAtLeast(0))
+    }
+
+    fun replaceAllInFile() {
+        if (matches.isEmpty()) return
+        val updated = As3TextOps.replaceAll(
+            content,
+            matches.map { As3TextMatch(it.start, it.end) },
+            replacement,
+        )
+        editorValue = TextFieldValue(updated)
+        activeMatchIndex = 0
+        onContent(updated)
+    }
+
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(9.dp)) {
+        SectionHeading(
+            "SOURCE EDITOR",
+            "${path.substringAfterLast('/').ifBlank { "No file selected" }}${if (dirty) "  •  unsaved" else ""}",
+        )
         if (path.isBlank()) {
             EmptyState("Choose a class from the Tree or Search tab")
         } else {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(path, Modifier.weight(1f), color = Muted, fontSize = 10.sp, maxLines = 1)
                 Button(onClick = onSave, enabled = dirty, shape = RoundedCornerShape(11.dp)) {
-                    Icon(Icons.Filled.Save, null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(5.dp)); Text("Save", fontSize = 11.sp)
+                    Icon(Icons.Filled.Save, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Save", fontSize = 11.sp)
                 }
             }
-            Surface(Modifier.weight(1f).fillMaxWidth(), color = Color(0xFF070F1D), shape = RoundedCornerShape(16.dp), border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF2D3A54))) {
+
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                OutlinedTextField(
+                    value = findQuery,
+                    onValueChange = { onFindQuery(it); activeMatchIndex = 0 },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    label = { Text("Find in this file") },
+                    leadingIcon = { Icon(Icons.Filled.Search, null, tint = Cyan) },
+                )
+                FilterChip(
+                    selected = editorCaseSensitive,
+                    onClick = { editorCaseSensitive = !editorCaseSensitive; activeMatchIndex = 0 },
+                    label = { Text("Aa", fontSize = 10.sp) },
+                )
+                Surface(color = Color(0xFF17243A), shape = RoundedCornerShape(10.dp)) {
+                    Text(
+                        if (matches.isEmpty()) "0 / 0" else "${safeMatchIndex + 1} / ${matches.size}",
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 14.dp),
+                        color = Mint,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                    )
+                }
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { selectMatch(safeMatchIndex - 1) }, enabled = matches.isNotEmpty()) {
+                    Text("Previous")
+                }
+                TextButton(onClick = { selectMatch(safeMatchIndex + 1) }, enabled = matches.isNotEmpty()) {
+                    Text("Next")
+                }
+                Spacer(Modifier.weight(1f))
+                Text(
+                    if (currentMatch == null) "No match" else "Offset ${currentMatch.start}",
+                    color = Muted,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                OutlinedTextField(
+                    value = replacement,
+                    onValueChange = { replacement = it },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    label = { Text("Replace with") },
+                )
+                OutlinedButton(
+                    onClick = ::replaceCurrent,
+                    enabled = currentMatch != null,
+                    shape = RoundedCornerShape(10.dp),
+                ) { Text("Replace") }
+                Button(
+                    onClick = ::replaceAllInFile,
+                    enabled = matches.isNotEmpty(),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7657A8)),
+                ) { Text("All") }
+            }
+
+            Surface(
+                Modifier.weight(1f).fillMaxWidth(),
+                color = Color(0xFF070F1D),
+                shape = RoundedCornerShape(16.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF2D3A54)),
+            ) {
                 BasicTextField(
-                    value = content,
-                    onValueChange = onContent,
+                    value = editorValue,
+                    onValueChange = { value ->
+                        editorValue = value
+                        onContent(value.text)
+                    },
                     modifier = Modifier.fillMaxSize().padding(14.dp),
-                    textStyle = TextStyle(color = Color(0xFFD8E4F6), fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 18.sp),
+                    textStyle = TextStyle(
+                        color = Color(0xFFD8E4F6),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                    ),
                     cursorBrush = Brush.verticalGradient(listOf(Cyan, Violet)),
                     decorationBox = { inner ->
                         Box {
-                            if (content.isEmpty()) Text("// Select an AS3 source file…", color = Muted, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                            if (editorValue.text.isEmpty()) {
+                                Text(
+                                    "// Select an AS3 source file…",
+                                    color = Muted,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.sp,
+                                )
+                            }
                             inner()
                         }
                     },
                 )
             }
-            Text("UTF-8 · AS3 source · Save before rebuilding", color = Muted, fontSize = 9.sp)
+            Text(
+                "UTF-8 · AS3 source · Find next/previous selects the match · Replace acts only in this file · Save before rebuilding",
+                color = Muted,
+                fontSize = 9.sp,
+            )
         }
     }
 }
@@ -719,14 +1014,18 @@ private fun BuildPanel(projectName: String, dirty: Boolean, busy: Boolean, onBui
                 MetaRow("EDITOR STATUS", if (dirty) "Unsaved changes" else "Ready")
             }
         }
-        if (dirty) {
+        if (projectName.isBlank()) {
+            Surface(color = Panel, shape = RoundedCornerShape(12.dp)) {
+                Text("Open an SWF project before starting a build.", Modifier.padding(12.dp), color = Muted, fontSize = 11.sp)
+            }
+        } else if (dirty) {
             Surface(color = Color(0xFF4A3420), shape = RoundedCornerShape(12.dp)) {
                 Text("Save your open AS3 source before building.", Modifier.padding(12.dp), color = Color(0xFFFFD59A), fontSize = 11.sp)
             }
         }
         Button(
             onClick = onBuild,
-            enabled = !busy && !dirty,
+            enabled = !busy && !dirty && projectName.isNotBlank(),
             modifier = Modifier.fillMaxWidth().height(54.dp),
             shape = RoundedCornerShape(16.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Mint, contentColor = Ink),
@@ -761,7 +1060,7 @@ private fun EmptyState(title: String, detail: String = "") {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Icon(Icons.Filled.Cloud, null, tint = Color(0xFF51617E), modifier = Modifier.size(30.dp))
+        Icon(Icons.Filled.FolderOpen, null, tint = Color(0xFF51617E), modifier = Modifier.size(30.dp))
         Text(title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Color(0xFFD7E0F0))
         if (detail.isNotBlank()) Text(detail, color = Muted, fontSize = 10.sp)
     }

@@ -1,4 +1,4 @@
-name: Build FlashForge APK
+name: Build FlashForge Offline APKs
 
 on:
   push:
@@ -10,26 +10,45 @@ permissions:
   contents: read
 
 concurrency:
-  group: flashforge-android-${{ github.ref }}
+  group: flashforge-offline-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  android:
-    name: Build Android application
+  build:
+    name: Build bundled offline runtime (${{ matrix.flavor }})
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavor: arm32
+            termux_arch: arm
+            docker_platform: linux/arm/v7
+            android_abi: armeabi-v7a
+            gradle_suffix: Arm32
+          - flavor: arm64
+            termux_arch: aarch64
+            docker_platform: linux/arm64
+            android_abi: arm64-v8a
+            gradle_suffix: Arm64
+          - flavor: x64
+            termux_arch: x86_64
+            docker_platform: linux/amd64
+            android_abi: x86_64
+            gradle_suffix: X64
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+      - name: Checkout source
+        uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Gradle 9.8.1
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '9.8.1'
@@ -37,29 +56,117 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install Android SDK packages
+      - name: Install Android SDK packages and build helpers
         run: |
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          sdkmanager "platform-tools" "platforms;android-37.1" "build-tools;36.0.0"
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev patchelf file xz-utils
 
-      - name: Build installable debug APK
-        run: gradle --no-daemon --stacktrace :app:assembleDebug
+      - name: Set up QEMU and Docker Buildx
+        uses: docker/setup-qemu-action@v3
 
-      - name: Build release APK (unsigned)
-        run: gradle --no-daemon --stacktrace :app:assembleRelease
+      - uses: docker/setup-buildx-action@v3
 
-      - name: Upload installable debug APK
-        uses: actions/upload-artifact@v7
+      - name: Build architecture-matched Debian + OpenJDK + FFDec rootfs
+        run: |
+          mkdir -p "$RUNNER_TEMP/rootfs-export"
+          docker buildx build \
+            --platform "${{ matrix.docker_platform }}" \
+            --build-arg FFDEC_VERSION=26.6.0 \
+            --file runtime/Dockerfile \
+            --output "type=local,dest=$RUNNER_TEMP/rootfs-export" \
+            runtime
+          test -s "$RUNNER_TEMP/rootfs-export/rootfs.tar.gz"
+
+      - name: Fetch and verify Termux PRoot native runtime
+        run: |
+          mkdir -p "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}"
+          python3 scripts/fetch_termux_native.py \
+            --termux-arch "${{ matrix.termux_arch }}" \
+            --jni-dir "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}"
+          echo '--- Native dependency table ---'
+          readelf -h "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}/libproot.so" | grep -E 'Class:|Machine:'
+          readelf -d "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}/libproot.so" | grep NEEDED || true
+          test -s "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}/libproot-loader.so"
+          test -s "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}/libtalloc.so"
+          test -s "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}/libandroid-shmem.so"
+          python3 scripts/check_native_runtime.py \
+            --jni-dir "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}" \
+            --arch "${{ matrix.termux_arch }}"
+
+      - name: Assert the APK does not request network access
+        run: |
+          if grep -q 'android.permission.INTERNET' app/src/main/AndroidManifest.xml; then
+            echo 'FlashForge is designed to run the FFDec engine locally; INTERNET permission is not allowed.' >&2
+            exit 1
+          fi
+
+      - name: Test runtime packaging and ELF verification helpers
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+
+      - name: Bundle local runtime assets and checksums
+        run: |
+          asset_dir="app/src/${{ matrix.flavor }}/assets/engine"
+          mkdir -p "$asset_dir"
+          cp "$RUNNER_TEMP/rootfs-export/rootfs.tar.gz" "$asset_dir/rootfs.tar.gz"
+          sha="$(sha256sum "$asset_dir/rootfs.tar.gz" | awk '{print $1}')"
+          rootfs_bytes="$(cat "$RUNNER_TEMP/rootfs-export/rootfs-uncompressed-bytes")"
+          test "$rootfs_bytes" -gt 0
+          cat > "$asset_dir/manifest.json" <<JSON
+          {
+            "runtime_version": "flashforge-1.4.3-ffdec-26.6.0-openjdk-21-proot-5.1.107.104-${{ matrix.termux_arch }}",
+            "ffdec_version": "26.6.0",
+            "java_version": "21",
+            "proot_version": "5.1.107.104",
+            "architecture": "${{ matrix.android_abi }}",
+            "rootfs_sha256": "$sha",
+            "rootfs_uncompressed_bytes": $rootfs_bytes
+          }
+          JSON
+          python3 -m json.tool "$asset_dir/manifest.json" >/dev/null
+          du -h "$asset_dir/rootfs.tar.gz"
+
+      - name: Run Android unit tests
+        run: gradle --no-daemon --stacktrace ":app:test${{ matrix.gradle_suffix }}DebugUnitTest"
+
+      - name: Build debug and release APKs
+        run: |
+          gradle --no-daemon --stacktrace ":app:assemble${{ matrix.gradle_suffix }}Debug"
+          gradle --no-daemon --stacktrace ":app:assemble${{ matrix.gradle_suffix }}Release"
+
+      - name: Verify APK contains local runtime and preserved ELF metadata
+        run: |
+          debug_apk=$(find "app/build/outputs/apk/${{ matrix.flavor }}/debug" -name '*.apk' -print -quit)
+          test -n "$debug_apk"
+          unzip -l "$debug_apk" | grep -E 'libproot.so|libproot-loader.so|libtalloc.so|libandroid-shmem.so|assets/engine/rootfs.tar.gz|assets/engine/manifest.json'
+          if "$ANDROID_HOME/build-tools/36.0.0/aapt" dump permissions "$debug_apk" | grep -q 'android.permission.INTERNET'; then
+            echo 'Merged APK unexpectedly requests INTERNET permission.' >&2
+            exit 1
+          fi
+          packaged_native="$RUNNER_TEMP/packaged-native"
+          mkdir -p "$packaged_native"
+          for name in libproot.so libproot-loader.so libtalloc.so libandroid-shmem.so; do
+            unzip -p "$debug_apk" "lib/${{ matrix.android_abi }}/$name" > "$packaged_native/$name"
+            test -s "$packaged_native/$name"
+          done
+          python3 scripts/check_native_runtime.py \
+            --jni-dir "$packaged_native" \
+            --arch "${{ matrix.termux_arch }}"
+          unzip -p "$debug_apk" assets/engine/manifest.json | python3 -m json.tool >/dev/null
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
         with:
-          name: FlashForge-debug-APK
-          path: app/build/outputs/apk/debug/*.apk
+          name: FlashForge-${{ matrix.flavor }}-debug-offline
+          path: app/build/outputs/apk/${{ matrix.flavor }}/debug/*.apk
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload unsigned release APK
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
-          name: FlashForge-release-unsigned
-          path: app/build/outputs/apk/release/*.apk
+          name: FlashForge-${{ matrix.flavor }}-release-unsigned-offline
+          path: app/build/outputs/apk/${{ matrix.flavor }}/release/*.apk
           if-no-files-found: error
           retention-days: 14

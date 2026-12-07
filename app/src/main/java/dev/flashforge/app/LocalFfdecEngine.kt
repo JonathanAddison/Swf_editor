@@ -297,7 +297,7 @@ class LocalFfdecEngine(private val context: Context) {
                     val raw = entry.name.removePrefix("./")
                     if (raw.isBlank() || raw == ".") continue
                     val normalized = java.nio.file.Paths.get(raw).normalize()
-                    if (normalized.isAbsolute || normalized.startsWith("..") || raw.contains('\\') || raw.contains('\u0000')) {
+                    if (normalized.isAbsolute() || normalized.startsWith("..") || raw.contains('\\') || raw.contains('\u0000')) {
                         throw EngineException("Unsafe path found in the bundled runtime archive")
                     }
                     val output = File(destination, normalized.toString()).absoluteFile
@@ -307,14 +307,14 @@ class LocalFfdecEngine(private val context: Context) {
                     when {
                         entry.isDirectory -> {
                             output.mkdirs()
-                            dirsToChmod += output to (entry.mode and 0x1ff)
+                            dirsToChmod.add(output to (entry.mode.toInt() and 0x1ff))
                         }
                         entry.isSymbolicLink -> {
                             output.parentFile?.mkdirs()
                             val rawTarget = java.nio.file.Paths.get(entry.linkName)
                             // Tar stores absolute symlinks relative to the guest root. Convert
                             // them to a host-relative path so extraction never touches / on Android.
-                            val targetInsideRoot = if (rawTarget.isAbsolute) {
+                            val targetInsideRoot = if (rawTarget.isAbsolute()) {
                                 File(destination, rawTarget.toString().removePrefix("/"))
                             } else {
                                 File(output.parentFile, entry.linkName)
@@ -322,7 +322,7 @@ class LocalFfdecEngine(private val context: Context) {
                             if (!targetInsideRoot.toPath().startsWith(rootCanonical.toPath())) {
                                 throw EngineException("Runtime archive symlink escaped its extraction directory")
                             }
-                            val storedTarget = if (rawTarget.isAbsolute) {
+                            val storedTarget = if (rawTarget.isAbsolute()) {
                                 output.parentFile.toPath().relativize(targetInsideRoot.toPath()).toString()
                             } else {
                                 entry.linkName
@@ -332,7 +332,7 @@ class LocalFfdecEngine(private val context: Context) {
                         }
                         entry.isLink -> {
                             val rawTarget = java.nio.file.Paths.get(entry.linkName.removePrefix("./"))
-                            val targetInsideRoot = if (rawTarget.isAbsolute) {
+                            val targetInsideRoot = if (rawTarget.isAbsolute()) {
                                 File(destination, rawTarget.toString().removePrefix("/"))
                             } else {
                                 File(destination, rawTarget.toString())
@@ -355,7 +355,7 @@ class LocalFfdecEngine(private val context: Context) {
                                     out.write(buffer, 0, n)
                                 }
                             }
-                            Os.chmod(output.absolutePath, entry.mode and 0x1ff)
+                            Os.chmod(output.absolutePath, entry.mode.toInt() and 0x1ff)
                         }
                     }
                 }

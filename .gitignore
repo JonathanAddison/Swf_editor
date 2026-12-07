@@ -6,3 +6,17 @@ local.properties
 .env
 backend/.env
 .DS_Store
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.swp
+*.tmp
+
+# Generated, architecture-specific bundled runtime artifacts (created by GitHub Actions).
+/app/src/arm64/assets/engine/rootfs.tar.gz
+/app/src/x64/assets/engine/rootfs.tar.gz
+/app/src/arm64/jniLibs/arm64-v8a/*.so
+/app/src/x64/jniLibs/x86_64/*.so
+
+/app/src/arm32/assets/engine/rootfs.tar.gz
+/app/src/arm32/jniLibs/armeabi-v7a/*.so

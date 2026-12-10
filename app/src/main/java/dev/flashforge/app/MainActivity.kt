@@ -123,7 +123,7 @@ class MainActivity : ComponentActivity() {
     }
 
     @Deprecated("Deprecated in Android; retained for API 26-28 Downloads compatibility")
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == LEGACY_DOWNLOADS_PERMISSION_REQUEST) {
             if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {

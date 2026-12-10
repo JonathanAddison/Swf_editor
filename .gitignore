@@ -1,0 +1,16 @@
+.gradle/
+.idea/
+local.properties
+**/build/
+*.iml
+.env
+backend/.env
+.DS_Store
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.swp
+*.tmp
+
+# Generated FFDec merge output (created by GitHub Actions).
+/app/libs/*.jar

@@ -4,7 +4,7 @@
 - اجرای FFDec CLI از طریق Debian + PRoot + OpenJDK حذف شد.
 - موتور جدید از کلاس‌های Java خود FFDec استفاده می‌کند و شیء SWF را از فایل منبع اصلی می‌سازد.
 - Workflow به دانلود و pin کردن FFDec 26.6.0، کامپایل Stubهای محدود AWT و تولید `ffdec-all.jar` تغییر کرد.
-- Workflow مسیرهای تو در توی JAR را حفظ می‌کند تا فایل‌های هم‌نام روی هم نوشته نشوند؛ License/Noticeهای بالادستی را نیز در assets می‌گذارد.
+- Workflow مسیرهای تو در توی JAR را حفظ می‌کند تا فایل‌های هم‌نام روی هم نوشته نشوند؛ License/Noticeهای بالادستی را نیز در assets می‌گذارد. کنترل کلاس‌های لازم با API واقعی FFDec 26.6.0 هماهنگ شد؛ `ScriptExporter` شرط لازم نیست و خروج AS3 از `ScriptPack.export()` استفاده می‌کند.
 - MultiDex برای مجموعهٔ کلاس‌های FFDec فعال شد؛ `minSdk 26` نیاز به کتابخانهٔ MultiDex جداگانه ندارد.
 - ادغام JAR اکنون `META-INF/services` را ادغام می‌کند، به ترتیب اولویت duplicate classها را گزارش می‌دهد و امضاها، multi-release classها و `module-info.class` را حذف می‌کند.
 - Build از `source.swf` اصلی انجام می‌شود؛ هش SHA-256 خروجی AS3 اولیه نگه داشته می‌شود تا Build بدون تغییر، بی‌جهت Import اجرا نکند.

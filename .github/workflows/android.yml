@@ -41,16 +41,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
         with:
-          packages: ""
-          accept-android-sdk-licenses: true
-
-      - name: Install Android 37.1 SDK
-        run: |
-          set -euo pipefail
-          sdkmanager --install \
-            "platforms;android-37.1" \
-            "build-tools;37.0.0" \
-            --channel=3
+          packages: "platforms;android-37 build-tools;37.0.0"
 
       - name: Download pinned FFDec distribution
         run: |
@@ -91,7 +82,12 @@ jobs:
             --output app/libs/ffdec-all.jar \
             --version "$FFDEC_VERSION"
           jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/SWF.class'
-          jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/exporters/ScriptExporter.class'
+          jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/abc/ScriptPack.class'
+          jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/abc/AbcIndexing.class'
+          jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/abc/types/ConvertData.class'
+          jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/exporters/settings/ScriptExportSettings.class'
+          jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/exporters/modes/ScriptExportMode.class'
+          jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/helpers/HighlightedTextWriter.class'
           jar tf app/libs/ffdec-all.jar | grep -E '^com/jpexs/decompiler/flash/importers/(as3/)?AS3ScriptImporter.class$'
 
       - name: Dump FFDec importer API for diagnostics

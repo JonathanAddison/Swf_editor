@@ -14,8 +14,15 @@ from typing import Iterable
 SIGNATURE_SUFFIXES = (".SF", ".RSA", ".DSA", ".EC")
 FORBIDDEN_PREFIXES = ("kotlin/", "org/jetbrains/", "META-INF/versions/")
 REQUIRED_CLASSES = (
+    # FFDec 26.6.0 exposes per-script export through ScriptPack; there is no
+    # required ScriptExporter facade in this direct-library integration.
     "com/jpexs/decompiler/flash/SWF.class",
-    "com/jpexs/decompiler/flash/exporters/ScriptExporter.class",
+    "com/jpexs/decompiler/flash/abc/ScriptPack.class",
+    "com/jpexs/decompiler/flash/abc/AbcIndexing.class",
+    "com/jpexs/decompiler/flash/abc/types/ConvertData.class",
+    "com/jpexs/decompiler/flash/exporters/settings/ScriptExportSettings.class",
+    "com/jpexs/decompiler/flash/exporters/modes/ScriptExportMode.class",
+    "com/jpexs/decompiler/flash/helpers/HighlightedTextWriter.class",
 )
 IMPORTER_CLASSES = (
     "com/jpexs/decompiler/flash/importers/AS3ScriptImporter.class",

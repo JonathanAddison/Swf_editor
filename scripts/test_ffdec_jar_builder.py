@@ -27,7 +27,12 @@ class MergeFfdecJarTests(unittest.TestCase):
             })
             lib = self.make_jar(root / "ffdec_lib.jar", {
                 "com/jpexs/decompiler/flash/SWF.class": b"swf",
-                "com/jpexs/decompiler/flash/exporters/ScriptExporter.class": b"exporter",
+                "com/jpexs/decompiler/flash/abc/ScriptPack.class": b"script-pack",
+                "com/jpexs/decompiler/flash/abc/AbcIndexing.class": b"abc-index",
+                "com/jpexs/decompiler/flash/abc/types/ConvertData.class": b"convert-data",
+                "com/jpexs/decompiler/flash/exporters/settings/ScriptExportSettings.class": b"settings",
+                "com/jpexs/decompiler/flash/exporters/modes/ScriptExportMode.class": b"mode",
+                "com/jpexs/decompiler/flash/helpers/HighlightedTextWriter.class": b"writer",
                 "com/jpexs/decompiler/flash/importers/AS3ScriptImporter.class": b"importer",
                 "java/awt/Color.class": b"different-color",
                 "META-INF/services/example.Service": b"example.High\nexample.Low\n",
@@ -46,6 +51,8 @@ class MergeFfdecJarTests(unittest.TestCase):
                     b"# high\nexample.High\nexample.Low\n",
                 )
                 names = set(merged.namelist())
+                self.assertNotIn("com/jpexs/decompiler/flash/exporters/ScriptExporter.class", names)
+                self.assertIn("com/jpexs/decompiler/flash/abc/ScriptPack.class", names)
                 self.assertNotIn("META-INF/TEST.SF", names)
                 self.assertIn("META-INF/third-party/ffdec_lib/LICENSE", names)
                 self.assertEqual(merged.read("META-INF/third-party/ffdec_lib/LICENSE"), b"license from ffdec_lib")

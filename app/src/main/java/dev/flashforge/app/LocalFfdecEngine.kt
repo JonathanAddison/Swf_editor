@@ -62,9 +62,13 @@ class LocalFfdecEngine(private val context: Context) {
         try {
             val swfClass = Class.forName(SWF_CLASS)
             swfClass.getConstructor(InputStream::class.java, Boolean::class.javaPrimitiveType)
-            Class.forName(SCRIPT_EXPORTER_CLASS)
-            Class.forName(SCRIPT_EXPORT_SETTINGS_CLASS)
-            scriptExportMode()
+            Class.forName(SCRIPT_PACK_CLASS)
+            Class.forName(ABC_INDEXING_CLASS)
+            Class.forName(CONVERT_DATA_CLASS)
+            Class.forName(HIGHLIGHTED_TEXT_WRITER_CLASS)
+            val settingsClass = Class.forName(SCRIPT_EXPORT_SETTINGS_CLASS)
+            val mode = scriptExportMode()
+            createScriptExportSettings(settingsClass, mode)
             val importer = IMPORTER_CLASSES.firstOrNull { classExists(it) }
             check(importer != null) {
                 "FFDec AS3 importer class is missing. The merged ffdec-all.jar is incomplete."
@@ -490,46 +494,61 @@ class LocalFfdecEngine(private val context: Context) {
     private fun exportScripts(swf: Any, exportRoot: File, packs: List<Any>): String {
         exportRoot.deleteRecursively()
         exportRoot.mkdirs()
-        val log = StringBuilder()
-        val scriptExporter = runCatching { Class.forName(SCRIPT_EXPORTER_CLASS) }.getOrNull()
-        val settingsClass = runCatching { Class.forName(SCRIPT_EXPORT_SETTINGS_CLASS) }.getOrNull()
-        val mode = runCatching { scriptExportMode() }.getOrNull()
 
-        if (scriptExporter != null && settingsClass != null && mode != null) {
-            val exporter = instantiateWithDefaults(scriptExporter)
-            val settings = instantiateWithDefaults(settingsClass)
-            if (exporter != null && settings != null) {
-                val pools = listOf(
-                    listOf(swf, exportRoot.absolutePath, exportRoot, settings, mode, null),
-                    listOf(swf, exportRoot, exportRoot.absolutePath, settings, mode, null),
-                )
-                var success: InvocationResult? = null
-                for (pool in pools) {
-                    val result = invokeCompatible(scriptExporter, exporter, "exportScripts", pool)
-                    if (result.invoked) {
-                        success = result
-                        break
-                    }
-                    if (result.failure.isNotBlank()) log.append(result.failure).append('\n')
-                }
-                if (success != null) {
-                    log.append("ScriptExporter: ").append(success.signature).append('\n')
-                } else {
-                    log.append("ScriptExporter did not match a callable method.\n")
-                }
+        val log = StringBuilder()
+        val settingsClass = Class.forName(SCRIPT_EXPORT_SETTINGS_CLASS)
+        val mode = scriptExportMode()
+        val settings = createScriptExportSettings(settingsClass, mode)
+        val abcIndex = invokeNoArgs(swf, "getLocalAbcIndex")
+            ?: invokeNoArgs(swf, "getAbcIndex")
+            ?: throw EngineException("FFDec SWF did not provide an ABC index for script export")
+
+        val entries = classEntries(packs)
+        val scriptsRoot = File(exportRoot, "scripts")
+        if (!scriptsRoot.mkdirs() && !scriptsRoot.isDirectory) {
+            throw EngineException("Could not create the AS3 scripts export directory")
+        }
+
+        var exportedByScriptPack = 0
+        val targetFiles = HashMap<String, File>()
+        for (entry in entries) {
+            // FFDec 26.6.0 exports one AS3 ScriptPack at a time. Its public API is
+            // getExportFile(String, ScriptExportSettings) followed by
+            // export(AbcIndexing, File, ScriptExportSettings, boolean).
+            val fileResult = invokeCompatible(
+                entry.pack.javaClass,
+                entry.pack,
+                "getExportFile",
+                listOf(scriptsRoot.absolutePath, settings),
+            )
+            val rawTarget = fileResult.value as? File
+            if (!fileResult.invoked || rawTarget == null) {
+                log.append("ScriptPack path failed for ").append(entry.fullName)
+                    .append(": ").append(fileResult.failure).append('\n')
+                continue
+            }
+            val target = requireExportTargetInside(scriptsRoot, rawTarget)
+            targetFiles[entry.fullName] = target
+
+            val exportResult = invokeCompatible(
+                entry.pack.javaClass,
+                entry.pack,
+                "export",
+                listOf(abcIndex, target, settings, false),
+            )
+            if (exportResult.invoked && target.isFile && target.length() > 0L) {
+                exportedByScriptPack++
             } else {
-                log.append("Could not instantiate ScriptExporter or ScriptExportSettings.\n")
+                log.append("ScriptPack export failed for ").append(entry.fullName)
+                    .append(": ").append(exportResult.failure).append('\n')
             }
         }
 
-        // The reference implementation uses toSource() as fallback. Here it also fills
-        // missing files from a partial ScriptExporter result, without overwriting files
-        // already exported by the official exporter.
-        val entries = classEntries(packs)
-        val scriptsRoot = File(exportRoot, "scripts")
+        // The per-ScriptPack exporter is the primary FFDec 26.6.0 path. Keep the
+        // toSource() fallback to fill files omitted or left empty by a partial export.
         var fallbackCount = 0
         for ((index, entry) in entries.withIndex()) {
-            val expected = classScriptFile(scriptsRoot, entry)
+            val expected = targetFiles[entry.fullName] ?: classScriptFile(scriptsRoot, entry)
             if (expected.isFile && expected.length() > 0L) continue
             val source = try {
                 sourceForClass(swf, entry)
@@ -546,10 +565,36 @@ class LocalFfdecEngine(private val context: Context) {
         }
 
         val exportedCount = countAsFiles(scriptsRoot)
-        log.append("FFDec classes: ").append(entries.size)
+        log.append("FFDec ScriptPacks: ").append(entries.size)
+            .append(" · ScriptPack exports: ").append(exportedByScriptPack)
             .append(" · script files: ").append(exportedCount)
             .append(" · fallback files: ").append(fallbackCount)
         return log.toString()
+    }
+
+    private fun createScriptExportSettings(type: Class<*>, mode: Any): Any {
+        val constructor = type.declaredConstructors.firstOrNull { candidate ->
+            val parameters = candidate.parameterTypes
+            parameters.size == 5 &&
+                parameters[0].isAssignableFrom(mode.javaClass) &&
+                parameters.drop(1).all { it == Boolean::class.javaPrimitiveType || it == java.lang.Boolean::class.java }
+        } ?: throw EngineException("FFDec ScriptExportSettings(mode, boolean, boolean, boolean, boolean) constructor is missing")
+
+        return try {
+            constructor.isAccessible = true
+            constructor.newInstance(mode, false, false, false, false)
+        } catch (failure: Throwable) {
+            throw EngineException("Could not create FFDec ScriptExportSettings: ${rootCause(failure).message}")
+        }
+    }
+
+    private fun requireExportTargetInside(scriptsRoot: File, target: File): File {
+        val root = scriptsRoot.canonicalFile.toPath()
+        val canonicalTarget = target.canonicalFile.toPath()
+        if (!canonicalTarget.startsWith(root)) {
+            throw EngineException("FFDec generated an AS3 export path outside the scripts directory")
+        }
+        return target
     }
 
     private fun classScriptFile(scriptsRoot: File, entry: ClassEntry): File {
@@ -1284,12 +1329,14 @@ class LocalFfdecEngine(private val context: Context) {
         private const val ORIGIN_SNAPSHOT_FILE = ".flashforge-origin.properties"
         private const val ORIGIN_MIGRATION_WARNING_FILE = ".flashforge-origin-migration-warning"
         private const val SWF_CLASS = "com.jpexs.decompiler.flash.SWF"
-        private const val SCRIPT_EXPORTER_CLASS = "com.jpexs.decompiler.flash.exporters.ScriptExporter"
+        private const val SCRIPT_PACK_CLASS = "com.jpexs.decompiler.flash.abc.ScriptPack"
+        private const val ABC_INDEXING_CLASS = "com.jpexs.decompiler.flash.abc.AbcIndexing"
         private const val SCRIPT_EXPORT_SETTINGS_CLASS = "com.jpexs.decompiler.flash.exporters.settings.ScriptExportSettings"
         private const val SCRIPT_EXPORT_MODE_CLASS = "com.jpexs.decompiler.flash.exporters.modes.ScriptExportMode"
         private const val CONVERT_DATA_CLASS = "com.jpexs.decompiler.flash.abc.types.ConvertData"
+        private const val HIGHLIGHTED_TEXT_WRITER_CLASS = "com.jpexs.decompiler.flash.helpers.HighlightedTextWriter"
         private val WRITER_CLASSES = listOf(
-            "com.jpexs.decompiler.flash.helpers.HighlightedTextWriter",
+            HIGHLIGHTED_TEXT_WRITER_CLASS,
             "com.jpexs.decompiler.flash.helpers.StringBuilderTextWriter",
         )
         private val IMPORTER_CLASSES = listOf(

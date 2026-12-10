@@ -22,8 +22,9 @@ import kotlin.concurrent.withLock
  * Direct Android backend for the FFDec library merged into app/libs/ffdec-all.jar.
  *
  * There is deliberately no Linux rootfs, PRoot process, external JVM, native runtime,
- * or network dependency here. Every operation constructs a fresh FFDec SWF model from
- * the project's original source.swf. The Compose UI and the project/draft model remain
+ * or network dependency here. SWF open/export keeps one FFDec model alive for a single
+ * sequential export pass; rebuilds construct their own model from the immutable source.swf.
+ * The Compose UI and the project/draft model remain
  * owned by FlashForge.
  *
  * FFDec's public Java API has moved between releases. The bridge therefore resolves
@@ -41,13 +42,7 @@ class LocalFfdecEngine(private val context: Context) {
     data class ProjectInfo(val id: String, val name: String, val scriptFiles: Int, val tree: TreeNode)
     data class ReplaceResult(val replacements: Int, val changedFiles: Int)
 
-    /** Lightweight export plan. It deliberately does not retain FFDec ScriptPack objects. */
-    private data class ClassDescriptor(
-        val fullName: String,
-        val simpleName: String,
-        val packageName: String,
-    )
-
+    /** One parsed FFDec model shared by every sequential class export. */
     private data class ClassEntry(
         val fullName: String,
         val simpleName: String,
@@ -55,11 +50,15 @@ class LocalFfdecEngine(private val context: Context) {
         val pack: Any,
     )
 
-    private data class ExportBatchResult(
-        val exported: Int,
-        val fallback: Int,
-        val failed: Int,
-        val details: String,
+    /**
+     * Keeps exactly one SWF/ABC graph alive for the complete export. Re-parsing for each
+     * batch is intentionally avoided: FFDec/ART retain parser and finalizer state and repeated
+     * full parses cause severe GC pressure on low-memory Android devices.
+     */
+    private data class ExportSession(
+        val packageCount: Int,
+        val abcIndex: Any,
+        val classes: List<ClassEntry>,
     )
 
     private data class InvocationResult(
@@ -162,25 +161,25 @@ class LocalFfdecEngine(private val context: Context) {
                 val parseStarted = System.nanoTime()
                 // Keep only lightweight names from this first pass. Retaining SWF/ABC/ScriptPack
                 // instances while exporting is expensive on Android Go devices.
-                val exportPlan = createExportPlan(source) { progress -> onProgress(progress) }
+                val exportSession = createExportSession(source) { progress -> onProgress(progress) }
                 DiagnosticLogger.info(
                     "SWF_PARSE_COMPLETE",
-                    "elapsedMs=${(System.nanoTime() - parseStarted) / 1_000_000L} packages=${exportPlan.first} classes=${exportPlan.second.size}",
+                    "elapsedMs=${(System.nanoTime() - parseStarted) / 1_000_000L} packages=${exportSession.packageCount} classes=${exportSession.classes.size}",
                 )
 
                 stage("Indexing ActionScript 3 packages…")
-                val packageCount = exportPlan.first
-                val classPlan = exportPlan.second
-                DiagnosticLogger.info("SWF_AS3_INDEX_COMPLETE", "packages=$packageCount classes=${classPlan.size} elapsedMs=${elapsedMs()}")
-                if (packageCount == 0 || classPlan.isEmpty()) {
+                val packageCount = exportSession.packageCount
+                val plannedClassCount = exportSession.classes.size
+                DiagnosticLogger.info("SWF_AS3_INDEX_COMPLETE", "packages=$packageCount classes=$plannedClassCount elapsedMs=${elapsedMs()}")
+                if (packageCount == 0 || plannedClassCount == 0) {
                     throw EngineException("This SWF does not contain editable ActionScript 3 classes")
                 }
 
                 stage("Exporting ActionScript 3 classes…")
-                val exportReport = exportScripts(source, exportDir, classPlan, onProgress)
+                val exportReport = exportScripts(exportDir, exportSession, onProgress)
                 val scripts = File(exportDir, "scripts")
                 val count = countAsFiles(scripts)
-                DiagnosticLogger.info("SWF_EXPORT_COMPLETE", "packages=$packageCount plannedClasses=${classPlan.size} scriptFiles=$count elapsedMs=${elapsedMs()} report=${exportReport.takeLast(4_000)}")
+                DiagnosticLogger.info("SWF_EXPORT_COMPLETE", "packages=$packageCount plannedClasses=$plannedClassCount scriptFiles=$count elapsedMs=${elapsedMs()} report=${exportReport.takeLast(4_000)}")
                 if (!scripts.isDirectory || count == 0) {
                     throw EngineException(
                         "FFDec loaded $packageCount AS3 packages but exported no .as files.\n${exportReport.takeLast(MAX_LOG_CHARS)}"
@@ -192,7 +191,7 @@ class LocalFfdecEngine(private val context: Context) {
                 val info = ProjectInfo(id, safeName, count, treeNode(scripts, exportDir))
                 touchProject(project)
                 cleanupProjectsLocked(id)
-                DiagnosticLogger.info("SWF_OPEN_SUCCESS", "name=$safeName projectId=$id packages=$packageCount plannedClasses=${classPlan.size} scriptFiles=$count totalElapsedMs=${elapsedMs()}")
+                DiagnosticLogger.info("SWF_OPEN_SUCCESS", "name=$safeName projectId=$id packages=$packageCount plannedClasses=$plannedClassCount scriptFiles=$count totalElapsedMs=${elapsedMs()}")
                 val skippedMarker = Regex("failed classes: (\\d+)").find(exportReport)
                 val skippedCount = skippedMarker?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
                 onProgress(
@@ -553,17 +552,18 @@ class LocalFfdecEngine(private val context: Context) {
         return list.filterNotNull()
     }
 
-    /**
-     * Parse and index once to produce a lightweight class plan. No ScriptPack or SWF reference
-     * escapes this method, allowing ART to reclaim the complete FFDec model before export.
-     */
-    private fun createExportPlan(
+    /** Parse the source exactly once and retain its ScriptPack references for one export pass. */
+    private fun createExportSession(
         source: File,
         onProgress: (String) -> Unit = {},
-    ): Pair<Int, List<ClassDescriptor>> {
+    ): ExportSession {
         val swf = loadSwf(source)
         val packs = as3Packs(swf)
-        return packs.size to classDescriptors(packs, onProgress)
+        val classes = classEntries(packs, onProgress)
+        val abcIndex = invokeNoArgs(swf, "getLocalAbcIndex")
+            ?: invokeNoArgs(swf, "getAbcIndex")
+            ?: throw EngineException("FFDec SWF did not provide an ABC index for script export")
+        return ExportSession(packs.size, abcIndex, classes)
     }
 
     /** Optional FFDec reflection must never swallow OutOfMemoryError. */
@@ -577,22 +577,22 @@ class LocalFfdecEngine(private val context: Context) {
         }
     }
 
-    private fun classDescriptor(pack: Any): ClassDescriptor? {
+    private fun classEntry(pack: Any): ClassEntry? {
         val classPath = optionalCall { invokeNoArgs(pack, "getClassPath") } ?: return null
         val simple = optionalCall { readPublicField(classPath, "className") as? String }
             ?.takeIf(::isSafeClassSegment) ?: return null
         val packageName = optionalCall { readPublicField(classPath, "packageStr")?.toString().orEmpty() }.orEmpty()
         if (packageName.isNotBlank() && packageName.split('.').any { !isSafeClassSegment(it) }) return null
         val full = if (packageName.isBlank()) simple else "$packageName.$simple"
-        return ClassDescriptor(full, simple, packageName)
+        return ClassEntry(full, simple, packageName, pack)
     }
 
-    private fun classDescriptors(
+    private fun classEntries(
         packs: List<Any>,
         onProgress: (String) -> Unit = {},
-    ): List<ClassDescriptor> {
-        val result = mutableListOf<ClassDescriptor>()
-        val seen = HashSet<String>()
+    ): List<ClassEntry> {
+        val result = ArrayList<ClassEntry>(packs.size)
+        val seen = HashSet<String>(packs.size)
         for ((index, pack) in packs.withIndex()) {
             if (index == 0 || (index + 1) % 25 == 0 || index == packs.lastIndex) {
                 val message = "Indexing AS3 class paths… ${index + 1}/${packs.size}"
@@ -601,40 +601,24 @@ class LocalFfdecEngine(private val context: Context) {
                     DiagnosticLogger.info("SWF_CLASS_INDEX_PROGRESS", message)
                 }
             }
-            val descriptor = classDescriptor(pack) ?: continue
-            if (seen.add(descriptor.fullName)) result += descriptor
+            val entry = classEntry(pack) ?: continue
+            if (seen.add(entry.fullName)) result += entry
         }
-        return result.sortedBy { it.fullName }
-    }
-
-    /** Resolve only the current batch's ScriptPack objects from a freshly parsed SWF model. */
-    private fun classEntriesForBatch(packs: List<Any>, plan: List<ClassDescriptor>): List<ClassEntry> {
-        val wanted = plan.mapTo(HashSet(plan.size)) { it.fullName }
-        val found = HashMap<String, ClassEntry>(plan.size)
-        for (pack in packs) {
-            val descriptor = classDescriptor(pack) ?: continue
-            if (descriptor.fullName in wanted && descriptor.fullName !in found) {
-                found[descriptor.fullName] = ClassEntry(
-                    descriptor.fullName,
-                    descriptor.simpleName,
-                    descriptor.packageName,
-                    pack,
-                )
-            }
-            if (found.size == wanted.size) break
-        }
-        return plan.mapNotNull { found[it.fullName] }
+        result.sortBy { it.fullName }
+        return result
     }
 
     /**
-     * Export in isolated batches. A ScriptPack export can allocate sizable temporary decompiler
-     * state; after each batch the SWF, ABC index and ScriptPack references become unreachable.
-     * Re-parsing the source costs time but bounds retained heap on devices with a 96 MiB heap.
+     * Sequential, single-model export.
+     *
+     * The old batch exporter reparsed the complete SWF 29 times for this 568-class project.
+     * That caused steadily increasing ART/FFDec finalizer pressure and eventually stalled
+     * the parser for minutes. This implementation parses once, exports directly to files,
+     * and performs GC only when measured heap pressure crosses a threshold.
      */
     private fun exportScripts(
-        source: File,
         exportRoot: File,
-        plan: List<ClassDescriptor>,
+        session: ExportSession,
         onProgress: (String) -> Unit = {},
     ): String {
         exportRoot.deleteRecursively()
@@ -647,184 +631,55 @@ class LocalFfdecEngine(private val context: Context) {
         }
 
         val runtime = Runtime.getRuntime()
-        val maxHeap = runtime.maxMemory()
-        val batchSize = when {
-            maxHeap <= 128L * MIB -> 8
-            maxHeap <= 192L * MIB -> 12
-            else -> 20
-        }
-        val batchCount = (plan.size + batchSize - 1) / batchSize
+        val maxHeap = runtime.maxMemory().coerceAtLeast(1L)
+        val softLimit = (maxHeap * 0.72).toLong()
+        val hardLimit = (maxHeap * 0.88).toLong()
         val exportStarted = System.nanoTime()
         var exported = 0
         var fallback = 0
         var failed = 0
-        val report = StringBuilder()
+        var oomCount = 0
+        var gcCount = 0
+        var lastGcAtClass = 0
+        val details = StringBuilder()
 
         DiagnosticLogger.info(
             "SWF_EXPORT_PLAN",
-            "classes=${plan.size} batchSize=$batchSize batches=$batchCount maxHeapBytes=$maxHeap largeHeapEnabled=true",
+            "strategy=single-model-sequential classes=${session.classes.size} packages=${session.packageCount} maxHeapBytes=$maxHeap softLimitBytes=$softLimit hardLimitBytes=$hardLimit",
         )
 
-        for (batchIndex in 0 until batchCount) {
-            val from = batchIndex * batchSize
-            val until = minOf(from + batchSize, plan.size)
-            val chunk = plan.subList(from, until)
-
-            // Force a collection between independent SWF models, not between each tiny method.
-            System.gc()
+        val settings = createScriptExportSettings(Class.forName(SCRIPT_EXPORT_SETTINGS_CLASS), scriptExportMode())
+        for ((index, entry) in session.classes.withIndex()) {
+            val classStarted = System.nanoTime()
+            val global = index + 1
             val usedBefore = runtime.totalMemory() - runtime.freeMemory()
-            onProgress("Preparing low-memory export batch ${batchIndex + 1}/$batchCount…")
-            DiagnosticLogger.info(
-                "SWF_EXPORT_BATCH_BEGIN",
-                "batch=${batchIndex + 1}/$batchCount classes=${from + 1}..$until usedHeapBytes=$usedBefore maxHeapBytes=$maxHeap",
-            )
 
-            val result = exportBatchWithRecovery(
-                source = source,
-                scriptsRoot = scriptsRoot,
-                plan = chunk,
-                globalOffset = from,
-                totalClasses = plan.size,
-                batchIndex = batchIndex,
-                batchCount = batchCount,
-                onProgress = onProgress,
-            )
-            exported += result.exported
-            fallback += result.fallback
-            failed += result.failed
-            if (result.details.isNotBlank()) {
-                if (report.length > MAX_LOG_CHARS) report.delete(0, report.length - MAX_LOG_CHARS / 2)
-                report.append(result.details).append('\n')
-            }
-
-            // exportScriptBatch owns all FFDec instances. Once it returns, these are collectible.
-            System.gc()
-            val usedAfter = runtime.totalMemory() - runtime.freeMemory()
-            val batchElapsed = (System.nanoTime() - exportStarted) / 1_000_000L
-            DiagnosticLogger.info(
-                "SWF_EXPORT_BATCH_COMPLETE",
-                "batch=${batchIndex + 1}/$batchCount exported=${result.exported} fallback=${result.fallback} failed=${result.failed} usedHeapBytes=$usedAfter maxHeapBytes=$maxHeap elapsedMs=$batchElapsed",
-            )
-        }
-
-        val exportedCount = countAsFiles(scriptsRoot)
-        val elapsedMs = (System.nanoTime() - exportStarted) / 1_000_000L
-        report.append("FFDec ScriptPacks: ").append(plan.size)
-            .append(" · ScriptPack exports: ").append(exported)
-            .append(" · script files: ").append(exportedCount)
-            .append(" · fallback files: ").append(fallback)
-            .append(" · failed classes: ").append(failed)
-            .append(" · batches: ").append(batchCount)
-            .append(" · elapsedMs: ").append(elapsedMs)
-        return report.toString().takeLast(MAX_LOG_CHARS)
-    }
-
-    /**
-     * If a particular ScriptPack still exhausts the heap, retry the range as smaller isolated
-     * batches. A single class that cannot fit is recorded and skipped so the rest of the project
-     * can still open. Every retry reparses the source and therefore starts with a fresh FFDec model.
-     */
-    private fun exportBatchWithRecovery(
-        source: File,
-        scriptsRoot: File,
-        plan: List<ClassDescriptor>,
-        globalOffset: Int,
-        totalClasses: Int,
-        batchIndex: Int,
-        batchCount: Int,
-        onProgress: (String) -> Unit,
-    ): ExportBatchResult {
-        return try {
-            exportScriptBatch(source, scriptsRoot, plan, globalOffset, totalClasses, batchIndex, batchCount, onProgress)
-        } catch (oom: OutOfMemoryError) {
-            System.gc()
-            val runtime = Runtime.getRuntime()
-            val used = runtime.totalMemory() - runtime.freeMemory()
-            val range = if (plan.isEmpty()) "empty" else "${plan.first().fullName}..${plan.last().fullName}"
-            DiagnosticLogger.warn(
-                "SWF_EXPORT_BATCH_OOM",
-                "batch=${batchIndex + 1}/$batchCount range=$range classes=${plan.size} usedHeapBytes=$used maxHeapBytes=${runtime.maxMemory()} action=${if (plan.size > 1) "split" else "skip-single-class"}",
-            )
-
-            if (plan.size <= 1) {
-                val className = plan.firstOrNull()?.fullName ?: "unknown"
-                return ExportBatchResult(
-                    exported = 0,
-                    fallback = 0,
-                    failed = 1,
-                    details = "Skipped $className: FFDec exhausted the Android heap even when exporting this class alone.\n",
+            // Avoid a full collection for every class when the live FFDec graph itself is
+            // large. Collect at most once per four classes unless hard pressure is reached.
+            val collectionDue = global - lastGcAtClass >= 4 || usedBefore >= hardLimit
+            if (usedBefore >= softLimit && collectionDue) {
+                val gcStarted = System.nanoTime()
+                System.gc()
+                gcCount++
+                lastGcAtClass = global
+                val usedAfterGc = runtime.totalMemory() - runtime.freeMemory()
+                DiagnosticLogger.info(
+                    "SWF_EXPORT_MEMORY_RECLAIM",
+                    "class=$global/${session.classes.size} usedBeforeBytes=$usedBefore usedAfterBytes=$usedAfterGc maxHeapBytes=$maxHeap gcElapsedMs=${(System.nanoTime() - gcStarted) / 1_000_000L}",
                 )
             }
 
-            val middle = plan.size / 2
-            val left = exportBatchWithRecovery(
-                source, scriptsRoot, plan.subList(0, middle), globalOffset, totalClasses,
-                batchIndex, batchCount, onProgress,
-            )
-            val right = exportBatchWithRecovery(
-                source, scriptsRoot, plan.subList(middle, plan.size), globalOffset + middle, totalClasses,
-                batchIndex, batchCount, onProgress,
-            )
-            ExportBatchResult(
-                exported = left.exported + right.exported,
-                fallback = left.fallback + right.fallback,
-                failed = left.failed + right.failed,
-                details = (left.details + right.details).takeLast(MAX_LOG_CHARS),
-            )
-        }
-    }
-
-    /** All heavy FFDec references are local to this method and are discarded after one batch. */
-    private fun exportScriptBatch(
-        source: File,
-        scriptsRoot: File,
-        plan: List<ClassDescriptor>,
-        globalOffset: Int,
-        totalClasses: Int,
-        batchIndex: Int,
-        batchCount: Int,
-        onProgress: (String) -> Unit,
-    ): ExportBatchResult {
-        val batchStarted = System.nanoTime()
-        val details = StringBuilder()
-        var exported = 0
-        var fallback = 0
-        var failed = 0
-
-        val swf = loadSwf(source)
-        val packs = as3Packs(swf)
-        val runtime = Runtime.getRuntime()
-        DiagnosticLogger.info(
-            "SWF_EXPORT_BATCH_MODEL_READY",
-            "batch=${batchIndex + 1}/$batchCount packages=${packs.size} parseElapsedMs=${(System.nanoTime() - batchStarted) / 1_000_000L} usedHeapBytes=${runtime.totalMemory() - runtime.freeMemory()} maxHeapBytes=${runtime.maxMemory()}",
-        )
-        val entries = classEntriesForBatch(packs, plan)
-        val entriesByName = entries.associateBy { it.fullName }
-        val abcIndex = invokeNoArgs(swf, "getLocalAbcIndex")
-            ?: invokeNoArgs(swf, "getAbcIndex")
-            ?: throw EngineException("FFDec SWF did not provide an ABC index for script export")
-        val settingsClass = Class.forName(SCRIPT_EXPORT_SETTINGS_CLASS)
-        val settings = createScriptExportSettings(settingsClass, scriptExportMode())
-
-        if (entries.size != plan.size) {
-            val missing = plan.map { it.fullName }.filterNot { entriesByName.containsKey(it) }
-            failed += missing.size
-            details.append("Could not resolve ").append(missing.size)
-                .append(" ScriptPack(s) in batch ").append(batchIndex + 1).append(": ")
-                .append(missing.take(10).joinToString(", ")).append('\n')
-        }
-
-        for ((localIndex, descriptor) in plan.withIndex()) {
-            val globalIndex = globalOffset + localIndex
-            val entry = entriesByName[descriptor.fullName] ?: continue
-            val message = "Exporting AS3 classes… ${globalIndex + 1}/$totalClasses · ${descriptor.fullName} · batch ${batchIndex + 1}/$batchCount"
+            val message = "Exporting AS3 classes… $global/${session.classes.size} · ${entry.fullName}"
             onProgress(message)
-            if (globalIndex == 0 || (globalIndex + 1) % 25 == 0 || globalIndex + 1 == totalClasses) {
-                DiagnosticLogger.info("SWF_EXPORT_PROGRESS", "$message batchElapsedMs=${(System.nanoTime() - batchStarted) / 1_000_000L}")
+            if (global == 1 || global % 10 == 0 || global == session.classes.size) {
+                DiagnosticLogger.info("SWF_EXPORT_PROGRESS", "$message elapsedMs=${(System.nanoTime() - exportStarted) / 1_000_000L}")
             }
 
-            var target: File? = null
+            // Resolve the deterministic destination before invoking FFDec so even an OOM
+            // during path discovery can clean up a partial file without allocating again.
+            var target: File? = classScriptFile(scriptsRoot, entry)
             var exportFailure = ""
+            var classOom = false
             try {
                 val fileResult = invokeCompatible(
                     entry.pack.javaClass,
@@ -838,8 +693,6 @@ class LocalFfdecEngine(private val context: Context) {
                 } else {
                     val safeTarget = requireExportTargetInside(scriptsRoot, rawTarget)
                     target = safeTarget
-                    // FFDec may refuse to overwrite existing files. Remove stale/partial output
-                    // before every attempt so a recovery retry cannot mistake it for success.
                     if (safeTarget.exists() && !safeTarget.delete()) {
                         throw EngineException("Could not replace a previous partial export: ${safeTarget.name}")
                     }
@@ -847,7 +700,7 @@ class LocalFfdecEngine(private val context: Context) {
                         entry.pack.javaClass,
                         entry.pack,
                         "export",
-                        listOf(abcIndex, safeTarget, settings, false),
+                        listOf(session.abcIndex, safeTarget, settings, false),
                     )
                     if (exportResult.invoked && safeTarget.isFile && safeTarget.length() > 0L) {
                         exported++
@@ -858,39 +711,101 @@ class LocalFfdecEngine(private val context: Context) {
             } catch (failure: Throwable) {
                 val cause = rootCause(failure)
                 if (cause is OutOfMemoryError) {
-                    // Remove a possibly truncated file before the OOM recovery retries this class.
+                    classOom = true
+                    oomCount++
                     val partial = target ?: classScriptFile(scriptsRoot, entry)
                     if (partial.isFile) partial.delete()
-                    throw cause
+                    exportFailure = "OutOfMemoryError while exporting ${entry.fullName}"
+                    System.gc()
+                    gcCount++
+                    lastGcAtClass = global
+                    DiagnosticLogger.warn(
+                        "SWF_EXPORT_CLASS_OOM",
+                        "class=$global/${session.classes.size} name=${entry.fullName} usedHeapBytes=${runtime.totalMemory() - runtime.freeMemory()} maxHeapBytes=$maxHeap",
+                    )
+                } else {
+                    exportFailure = "${failure.javaClass.simpleName}: ${cause.message}"
                 }
-                exportFailure = "${failure.javaClass.simpleName}: ${cause.message}"
             }
 
             val outputTarget = target ?: classScriptFile(scriptsRoot, entry)
             if (exportFailure.isNotBlank() && outputTarget.isFile) outputTarget.delete()
             if (!outputTarget.isFile || outputTarget.length() == 0L) {
-                try {
-                    val recovered = sourceForClass(swf, entry)
-                    if (!recovered.isNullOrBlank() && !recovered.startsWith("// AS3 unavailable")) {
-                        outputTarget.parentFile?.mkdirs()
-                        atomicWriteText(outputTarget, recovered)
-                        fallback++
-                    } else {
-                        failed++
-                        if (exportFailure.isNotBlank()) {
-                            details.append(entry.fullName).append(": ").append(exportFailure).append('\n')
+                val usedNow = runtime.totalMemory() - runtime.freeMemory()
+                // toSource() builds an in-memory String. Do not invoke it after OOM or when
+                // less than 28% of the Java heap remains available.
+                if (!classOom && usedNow < (maxHeap * 0.70).toLong()) {
+                    try {
+                        val recovered = sourceForClass(entry, session.abcIndex)
+                        if (!recovered.isNullOrBlank() && !recovered.startsWith("// AS3 unavailable")) {
+                            outputTarget.parentFile?.mkdirs()
+                            atomicWriteText(outputTarget, recovered)
+                            fallback++
+                        } else {
+                            failed++
+                            if (exportFailure.isNotBlank()) details.append(entry.fullName).append(": ").append(exportFailure).append('\n')
                         }
+                    } catch (failure: Throwable) {
+                        if (rootCause(failure) is OutOfMemoryError) {
+                            oomCount++
+                            System.gc()
+                            gcCount++
+                            lastGcAtClass = global
+                            DiagnosticLogger.warn("SWF_EXPORT_FALLBACK_OOM", "class=$global name=${entry.fullName}")
+                        }
+                        failed++
+                        details.append(entry.fullName).append(" fallback failed: ")
+                            .append(rootCause(failure).message ?: failure.javaClass.simpleName).append('\n')
                     }
-                } catch (failure: Throwable) {
-                    if (failure is OutOfMemoryError) throw failure
+                } else {
                     failed++
-                    details.append(entry.fullName).append(" fallback failed: ")
-                        .append(rootCause(failure).message).append('\n')
+                    if (exportFailure.isNotBlank()) details.append(entry.fullName).append(": ").append(exportFailure).append('\n')
                 }
             }
+
+            val classElapsed = (System.nanoTime() - classStarted) / 1_000_000L
+            val usedAfter = runtime.totalMemory() - runtime.freeMemory()
+            if (global == 1 || global % 10 == 0 || global == session.classes.size || classOom) {
+                DiagnosticLogger.info(
+                    "SWF_EXPORT_CLASS_COMPLETE",
+                    "class=$global/${session.classes.size} name=${entry.fullName} exported=$exported fallback=$fallback failed=$failed oom=$oomCount usedHeapBytes=$usedAfter maxHeapBytes=$maxHeap classElapsedMs=$classElapsed",
+                )
+            }
+
+            // Protect against a permanently wedged heap. A few pathological classes may be
+            // skipped, but the remaining project can still be indexed and edited.
+            if (oomCount >= 4 && usedAfter >= hardLimit) {
+                val remaining = session.classes.size - global
+                failed += remaining
+                details.append("Stopped after repeated memory exhaustion; skipped remaining ")
+                    .append(remaining).append(" classes.\n")
+                DiagnosticLogger.warn("SWF_EXPORT_EARLY_STOP", "atClass=$global remaining=$remaining usedHeapBytes=$usedAfter maxHeapBytes=$maxHeap")
+                break
+            }
+
+            if (details.length > MAX_LOG_CHARS) details.delete(0, details.length - MAX_LOG_CHARS / 2)
         }
 
-        return ExportBatchResult(exported, fallback, failed, details.toString())
+        val exportedCount = countAsFiles(scriptsRoot)
+        val elapsedMs = (System.nanoTime() - exportStarted) / 1_000_000L
+        DiagnosticLogger.info(
+            "SWF_EXPORT_SUMMARY",
+            "classes=${session.classes.size} exported=$exported fallback=$fallback failed=$failed oom=$oomCount gcCount=$gcCount scriptFiles=$exportedCount elapsedMs=$elapsedMs usedHeapBytes=${runtime.totalMemory() - runtime.freeMemory()} maxHeapBytes=$maxHeap",
+        )
+        details.append("FFDec ScriptPacks: ").append(session.classes.size)
+            .append(" · ScriptPack exports: ").append(exported)
+            .append(" · script files: ").append(exportedCount)
+            .append(" · fallback files: ").append(fallback)
+            .append(" · failed classes: ").append(failed)
+            .append(" · strategy: single-model-sequential")
+            .append(" · gcCount: ").append(gcCount)
+            .append(" · elapsedMs: ").append(elapsedMs)
+
+        if (exportedCount == 0 && fallback == 0 && oomCount > 0) {
+            // Keep the copied SWF so the user can retry with a less expensive mode later.
+            throw OutOfMemoryError("FFDec export exhausted the Android heap before producing any AS3 files")
+        }
+        return details.toString().takeLast(MAX_LOG_CHARS)
     }
 
     private fun createScriptExportSettings(type: Class<*>, mode: Any): Any {
@@ -930,11 +845,9 @@ class LocalFfdecEngine(private val context: Context) {
         return candidate
     }
 
-    private fun sourceForClass(swf: Any, entry: ClassEntry): String? {
+    private fun sourceForClass(entry: ClassEntry, abcIndex: Any): String? {
         val writer = createTextWriter() ?: return null
         val mode = scriptExportMode()
-        val abcIndex = optionalCall { invokeNoArgs(swf, "getLocalAbcIndex") }
-            ?: optionalCall { invokeNoArgs(swf, "getAbcIndex") }
         val convertData = optionalCall {
             instantiateWithDefaults(Class.forName(CONVERT_DATA_CLASS))
         }
@@ -946,7 +859,7 @@ class LocalFfdecEngine(private val context: Context) {
             for (i in method.parameterTypes.indices) {
                 val parameter = method.parameterTypes[i]
                 args[i] = when {
-                    abcIndex != null && parameter.isInstance(abcIndex) -> abcIndex
+                    parameter.isInstance(abcIndex) -> abcIndex
                     parameter.isInstance(writer) -> writer
                     parameter.isInstance(mode) -> mode
                     convertData != null && parameter.isInstance(convertData) -> convertData
@@ -1302,11 +1215,11 @@ class LocalFfdecEngine(private val context: Context) {
     private fun migrateOriginalSnapshot(project: File, source: File) {
         val migrationExport = File(project, ".ffdec-origin-migration-${UUID.randomUUID()}")
         try {
-            val exportPlan = createExportPlan(source)
-            if (exportPlan.first == 0 || exportPlan.second.isEmpty()) {
+            val exportSession = createExportSession(source)
+            if (exportSession.packageCount == 0 || exportSession.classes.isEmpty()) {
                 throw EngineException("Original source has no AS3 packages")
             }
-            val report = exportScripts(source, migrationExport, exportPlan.second)
+            val report = exportScripts(migrationExport, exportSession)
             if (countAsFiles(File(migrationExport, "scripts")) == 0) {
                 throw EngineException("Original SWF re-export produced no AS3 files: ${report.takeLast(3000)}")
             }

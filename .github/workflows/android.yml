@@ -111,7 +111,7 @@ jobs:
           fi
 
       - name: Test Android packaging helpers
-        run: python3 -m unittest scripts.test_ffdec_jar_builder scripts.test_verify_apk -v
+        run: python3 -m unittest scripts.test_ffdec_jar_builder scripts.test_verify_apk scripts.test_single_pass_export -v
 
       - name: Run FlashForge unit tests
         run: gradle --no-daemon --stacktrace :app:testDebugUnitTest

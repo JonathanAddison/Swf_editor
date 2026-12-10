@@ -18,7 +18,7 @@ REQUIRED_CLASSES = (
     # required ScriptExporter facade in this direct-library integration.
     "com/jpexs/decompiler/flash/SWF.class",
     "com/jpexs/decompiler/flash/abc/ScriptPack.class",
-    "com/jpexs/decompiler/flash/abc/AbcIndexing.class",
+    "com/jpexs/decompiler/flash/abc/avm2/parser/script/AbcIndexing.class",
     "com/jpexs/decompiler/flash/abc/types/ConvertData.class",
     "com/jpexs/decompiler/flash/exporters/settings/ScriptExportSettings.class",
     "com/jpexs/decompiler/flash/exporters/modes/ScriptExportMode.class",

@@ -83,7 +83,7 @@ jobs:
             --version "$FFDEC_VERSION"
           jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/SWF.class'
           jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/abc/ScriptPack.class'
-          jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/abc/AbcIndexing.class'
+          jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/abc/avm2/parser/script/AbcIndexing.class'
           jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/abc/types/ConvertData.class'
           jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/exporters/settings/ScriptExportSettings.class'
           jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/exporters/modes/ScriptExportMode.class'

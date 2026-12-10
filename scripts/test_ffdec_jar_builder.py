@@ -28,7 +28,7 @@ class MergeFfdecJarTests(unittest.TestCase):
             lib = self.make_jar(root / "ffdec_lib.jar", {
                 "com/jpexs/decompiler/flash/SWF.class": b"swf",
                 "com/jpexs/decompiler/flash/abc/ScriptPack.class": b"script-pack",
-                "com/jpexs/decompiler/flash/abc/AbcIndexing.class": b"abc-index",
+                "com/jpexs/decompiler/flash/abc/avm2/parser/script/AbcIndexing.class": b"abc-index",
                 "com/jpexs/decompiler/flash/abc/types/ConvertData.class": b"convert-data",
                 "com/jpexs/decompiler/flash/exporters/settings/ScriptExportSettings.class": b"settings",
                 "com/jpexs/decompiler/flash/exporters/modes/ScriptExportMode.class": b"mode",

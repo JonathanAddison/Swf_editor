@@ -1330,7 +1330,7 @@ class LocalFfdecEngine(private val context: Context) {
         private const val ORIGIN_MIGRATION_WARNING_FILE = ".flashforge-origin-migration-warning"
         private const val SWF_CLASS = "com.jpexs.decompiler.flash.SWF"
         private const val SCRIPT_PACK_CLASS = "com.jpexs.decompiler.flash.abc.ScriptPack"
-        private const val ABC_INDEXING_CLASS = "com.jpexs.decompiler.flash.abc.AbcIndexing"
+        private const val ABC_INDEXING_CLASS = "com.jpexs.decompiler.flash.abc.avm2.parser.script.AbcIndexing"
         private const val SCRIPT_EXPORT_SETTINGS_CLASS = "com.jpexs.decompiler.flash.exporters.settings.ScriptExportSettings"
         private const val SCRIPT_EXPORT_MODE_CLASS = "com.jpexs.decompiler.flash.exporters.modes.ScriptExportMode"
         private const val CONVERT_DATA_CLASS = "com.jpexs.decompiler.flash.abc.types.ConvertData"

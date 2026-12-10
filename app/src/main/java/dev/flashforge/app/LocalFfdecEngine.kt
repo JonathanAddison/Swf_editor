@@ -2,131 +2,183 @@ package dev.flashforge.app
 
 import android.content.Context
 import android.net.Uri
-import android.os.StatFs
-import android.system.Os
-import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
-import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream
-import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.IOException
-import java.security.DigestInputStream
+import java.io.OutputStream
+import java.lang.reflect.Constructor
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.security.MessageDigest
+import java.util.Properties
 import java.util.UUID
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 /**
- * Fully local FFDec host. The Android APK contains an ABI-matched PRoot launcher and
- * an ABI-matched Debian/OpenJDK/FFDec rootfs asset. No network service or Termux installation is used.
- * PRoot is a compatibility layer, not a security boundary: the guest has the same Android
- * app UID and can access only paths already available to this app.
+ * Direct Android backend for the FFDec library merged into app/libs/ffdec-all.jar.
+ *
+ * There is deliberately no Linux rootfs, PRoot process, external JVM, native runtime,
+ * or network dependency here. Every operation constructs a fresh FFDec SWF model from
+ * the project's original source.swf. The Compose UI and the project/draft model remain
+ * owned by FlashForge.
+ *
+ * FFDec's public Java API has moved between releases. The bridge therefore resolves
+ * methods by parameter types, never by blindly selecting the first overload. The build
+ * workflow pins FFDec 26.6.0 and emits javap diagnostics for the importer API.
  */
 class LocalFfdecEngine(private val context: Context) {
     private val filesRoot = File(context.filesDir, "flashforge")
-    private val engineRoot = File(filesRoot, "engine")
-    private val rootfs = File(engineRoot, "rootfs")
     private val projectsRoot = File(filesRoot, "projects")
-    private val cacheRoot = File(context.cacheDir, "ffdec-runtime")
-    private val lock = ReentrantLock()
+    private val lock = ReentrantLock(true)
+
+    @Volatile
+    private var ready = false
 
     data class ProjectInfo(val id: String, val name: String, val scriptFiles: Int, val tree: TreeNode)
     data class ReplaceResult(val replacements: Int, val changedFiles: Int)
 
+    private data class ClassEntry(
+        val fullName: String,
+        val simpleName: String,
+        val packageName: String,
+        val pack: Any,
+    )
+
+    private data class InvocationResult(
+        val invoked: Boolean,
+        val value: Any? = null,
+        val signature: String = "",
+        val failure: String = "",
+    )
+
+    private data class StagedFile(val target: File, val stage: File, val backup: File)
+
+    /** Verify that the embedded FFDec classes and the APIs needed by FlashForge are present. */
     fun ensureReady(): String = lock.withLock {
-        checkNativeRuntime()
-        filesRoot.mkdirs()
-        engineRoot.mkdirs()
-        projectsRoot.mkdirs()
-        cacheRoot.mkdirs()
-        val manifest = context.assets.open("engine/manifest.json").bufferedReader().use { org.json.JSONObject(it.readText()) }
-        val runtimeVersion = manifest.getString("runtime_version")
-        val expectedSha = manifest.getString("rootfs_sha256")
-        val expectedUncompressedBytes = manifest.optLong("rootfs_uncompressed_bytes", -1L)
-        if (expectedUncompressedBytes <= 0L) {
-            throw EngineException("The bundled runtime manifest is missing its uncompressed size")
+        try {
+            val swfClass = Class.forName(SWF_CLASS)
+            swfClass.getConstructor(InputStream::class.java, Boolean::class.javaPrimitiveType)
+            Class.forName(SCRIPT_EXPORTER_CLASS)
+            Class.forName(SCRIPT_EXPORT_SETTINGS_CLASS)
+            scriptExportMode()
+            val importer = IMPORTER_CLASSES.firstOrNull { classExists(it) }
+            check(importer != null) {
+                "FFDec AS3 importer class is missing. The merged ffdec-all.jar is incomplete."
+            }
+            check(createAs3Replacer() != null) {
+                "FFDec AS3 replacer factory is unavailable. Editing may work, but importing AS3 is not ready."
+            }
+            ready = true
+            val cleanupNote = cleanupLegacyLinuxRuntime()
+            "FFDec $FFDEC_VERSION · embedded Java backend · Android ART · no rootfs$cleanupNote"
+        } catch (failure: Throwable) {
+            ready = false
+            throw EngineException("Embedded FFDec initialization failed: ${rootCause(failure).message ?: rootCause(failure).javaClass.simpleName}")
         }
-        val readyMarker = File(rootfs, ".flashforge-runtime")
-        val expectedMarker = "$runtimeVersion\n$expectedSha"
-        if (!readyMarker.isFile || readyMarker.readText().trim() != expectedMarker || !File(rootfs, "opt/ffdec/ffdec.jar").isFile) {
-            installRootfs(expectedSha, runtimeVersion, expectedUncompressedBytes)
-        }
-        val versionCheck = runFfdec(listOf("-help"), timeoutSeconds = 90)
-        if (versionCheck.exitCode != 0) {
-            throw EngineException("FFDec runtime check failed: ${versionCheck.output.takeLast(1800)}")
-        }
-        "FFDec ${manifest.optString("ffdec_version", "bundled")} · local Linux runtime · offline"
     }
 
     fun openProject(uri: Uri, displayName: String): ProjectInfo = lock.withLock {
         requireEngineReady()
         val safeName = displayName.substringAfterLast('/').ifBlank { "input.swf" }
         if (!safeName.endsWith(".swf", ignoreCase = true)) throw EngineException("Select an SWF file")
+
         val id = UUID.randomUUID().toString()
         val project = projectDir(id)
         val exportDir = File(project, "export")
         project.mkdirs()
         exportDir.mkdirs()
         val source = File(project, "source.swf")
+
         try {
-            context.contentResolver.openInputStream(uri)?.use { input ->
+            val input = context.contentResolver.openInputStream(uri)
+                ?: throw EngineException("Android could not read the selected document")
+            input.use { stream ->
                 FileOutputStream(source).use { output ->
                     val buffer = ByteArray(64 * 1024)
                     var total = 0L
                     while (true) {
-                        val count = input.read(buffer)
+                        val count = stream.read(buffer)
                         if (count < 0) break
                         total += count
-                        if (total > MAX_SWF_BYTES) throw EngineException("SWF exceeds the ${MAX_SWF_BYTES / (1024 * 1024)} MiB limit")
+                        if (total > MAX_SWF_BYTES) {
+                            throw EngineException("SWF exceeds the ${MAX_SWF_BYTES / MIB} MiB limit")
+                        }
                         output.write(buffer, 0, count)
                     }
                     output.fd.sync()
-                    if (total < 8) throw EngineException("The selected file is too small to be a valid SWF")
+                    if (total < 8L) throw EngineException("The selected file is too small to be a valid SWF")
                 }
-            } ?: throw EngineException("Android could not read the selected document")
+            }
             validateSwf(source)
-            val guestSource = guestPath(source)
-            val guestExport = guestPath(exportDir)
-            val result = runFfdec(listOf("-onerror", "abort", "-export", "script", guestExport, guestSource), timeoutSeconds = 900)
-            if (result.exitCode != 0) throw EngineException(formatFfdecError("SWF decompilation failed", result))
+
+            val swf = loadSwf(source)
+            val packs = as3Packs(swf)
+            if (packs.isEmpty()) {
+                throw EngineException("This SWF does not contain editable ActionScript 3 classes")
+            }
+
+            val exportReport = exportScripts(swf, exportDir, packs)
             val scripts = File(exportDir, "scripts")
-            if (!scripts.isDirectory) throw EngineException("FFDec finished but did not produce an export/scripts folder. ${result.output.takeLast(1200)}")
-            val info = ProjectInfo(id, safeName, countAsFiles(scripts), treeNode(scripts, exportDir))
+            val count = countAsFiles(scripts)
+            if (!scripts.isDirectory || count == 0) {
+                throw EngineException(
+                    "FFDec loaded ${packs.size} AS3 packages but exported no .as files.\n${exportReport.takeLast(MAX_LOG_CHARS)}"
+                )
+            }
+
+            writeOriginalSnapshot(project, exportDir)
+            val info = ProjectInfo(id, safeName, count, treeNode(scripts, exportDir))
             touchProject(project)
             cleanupProjectsLocked(id)
             info
-        } catch (t: Throwable) {
+        } catch (failure: Throwable) {
             project.deleteRecursively()
-            throw t
+            throw failure
         }
     }
 
-    /** Rebuilds the lightweight project model from app-private files after activity/process recreation. */
+    /** Rebuilds the lightweight project model from app-private files after process recreation. */
     fun restoreProject(projectId: String, displayName: String): ProjectInfo? = lock.withLock {
         requireEngineReady()
         val project = projectDir(projectId)
         val source = File(project, "source.swf")
-        val scripts = File(project, "export/scripts")
-        if (!project.isDirectory || !source.isFile || source.length() !in 8..MAX_SWF_BYTES || !scripts.isDirectory) {
+        val exportRoot = File(project, "export")
+        val scripts = File(exportRoot, "scripts")
+        if (project.isSymbolicLink() || !project.isDirectory || source.isSymbolicLink() || !source.isFile ||
+            source.length() !in 8..MAX_SWF_BYTES || File(project, "export").isSymbolicLink() ||
+            scripts.isSymbolicLink() || !scripts.isDirectory) {
             return@withLock null
         }
-        try { validateSwf(source) } catch (_: Exception) { return@withLock null }
+        try {
+            validateSwf(source)
+        } catch (_: Exception) {
+            return@withLock null
+        }
+        if (countAsFiles(scripts) == 0) return@withLock null
+        // 1.4.3.x projects have no origin snapshot. Re-export the immutable original SWF
+        // to derive a true baseline; hashing the current export would silently classify
+        // old user edits as original and a later build would discard them.
+        if (!originSnapshotFile(project).isFile) {
+            migrateOriginalSnapshot(project, source)
+        }
         val safeName = displayName.substringAfterLast('/').ifBlank { "restored.swf" }
         touchProject(project)
         cleanupProjectsLocked(projectId)
-        ProjectInfo(projectId, safeName, countAsFiles(scripts), treeNode(scripts, File(project, "export")))
+        ProjectInfo(projectId, safeName, countAsFiles(scripts), treeNode(scripts, exportRoot))
     }
 
-    /** Saves an editor draft separately from the exported source; it is not imported into a SWF until Save is pressed. */
+    /** Save an editor draft separately. It is not imported until the user saves the AS3 file. */
     fun saveDraft(projectId: String, relativePath: String, content: String) = lock.withLock {
         val project = projectDir(projectId)
-        val source = safeScriptFile(project, relativePath) // Validate the same AS3 path policy as normal reads/writes.
+        val source = safeScriptFile(project, relativePath)
         val bytes = content.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_AS_FILE_BYTES) throw EngineException("AS3 draft exceeds the 3 MiB editor limit")
         if (content == source.readText(Charsets.UTF_8)) {
-            runCatching { draftFile(project, relativePath).delete() }
+            draftFile(project, relativePath).delete()
             touchProject(project)
             return@withLock
         }
@@ -135,10 +187,15 @@ class LocalFfdecEngine(private val context: Context) {
         val target = draftFile(project, relativePath)
         val temp = File(directory, ".${target.name}.${UUID.randomUUID()}.tmp")
         try {
-            FileOutputStream(temp).use { output -> output.write(bytes); output.fd.sync() }
+            FileOutputStream(temp).use { output ->
+                output.write(bytes)
+                output.fd.sync()
+            }
             atomicMove(temp, target)
             touchProject(project)
-        } finally { temp.delete() }
+        } finally {
+            temp.delete()
+        }
     }
 
     fun readDraft(projectId: String, relativePath: String): String? = lock.withLock {
@@ -165,17 +222,28 @@ class LocalFfdecEngine(private val context: Context) {
         touchProject(project)
     }
 
-    fun loadTree(projectId: String): TreeNode {
-        val export = File(projectDir(projectId), "export")
-        val scripts = File(export, "scripts")
-        if (!scripts.isDirectory) throw EngineException("The project's AS3 export folder is missing")
-        return treeNode(scripts, export)
+    fun loadTree(projectId: String): TreeNode = lock.withLock {
+        val project = projectDir(projectId)
+        val exportPath = File(project, "export")
+        val scriptsPath = File(exportPath, "scripts")
+        if (exportPath.isSymbolicLink() || scriptsPath.isSymbolicLink() || !scriptsPath.isDirectory) {
+            throw EngineException("The project's AS3 export folder is missing or unsafe")
+        }
+        val exportRoot = exportPath.canonicalFile
+        val scripts = scriptsPath.canonicalFile
+        if (!exportRoot.toPath().startsWith(project.canonicalFile.toPath()) ||
+            !scripts.toPath().startsWith(exportRoot.toPath())) {
+            throw EngineException("The project's AS3 export folder escaped private project storage")
+        }
+        treeNode(scripts, exportRoot)
     }
 
-    fun readFile(projectId: String, relativePath: String): String {
+    fun readFile(projectId: String, relativePath: String): String = lock.withLock {
         val file = safeScriptFile(projectDir(projectId), relativePath)
-        if (file.length() > MAX_AS_FILE_BYTES) throw EngineException("AS3 file is larger than 3 MiB; open it outside the text editor")
-        return file.readText(Charsets.UTF_8)
+        if (file.length() > MAX_AS_FILE_BYTES) {
+            throw EngineException("AS3 file is larger than 3 MiB; open it outside the text editor")
+        }
+        file.readText(Charsets.UTF_8)
     }
 
     fun saveFile(projectId: String, relativePath: String, content: String) = lock.withLock {
@@ -185,23 +253,39 @@ class LocalFfdecEngine(private val context: Context) {
         if (bytes.size > MAX_AS_FILE_BYTES) throw EngineException("AS3 source exceeds the 3 MiB editor limit")
         val temp = File(file.parentFile, ".${file.name}.${UUID.randomUUID()}.tmp")
         try {
-            FileOutputStream(temp).use { output -> output.write(bytes); output.fd.sync() }
+            FileOutputStream(temp).use { output ->
+                output.write(bytes)
+                output.fd.sync()
+            }
             atomicMove(temp, file)
-            runCatching { draftFile(project, relativePath).delete() }
+            draftFile(project, relativePath).delete()
             touchProject(project)
-        } finally { temp.delete() }
+        } finally {
+            temp.delete()
+        }
     }
 
-    fun search(projectId: String, query: String, caseSensitive: Boolean): SearchResponse {
-        require(!query.isEmpty()) { "Search text cannot be empty" }
-        return searchPaths(projectDir(projectId), allScriptPaths(projectDir(projectId)), query, caseSensitive)
+    fun search(projectId: String, query: String, caseSensitive: Boolean): SearchResponse = lock.withLock {
+        require(query.isNotEmpty()) { "Search text cannot be empty" }
+        val project = projectDir(projectId)
+        searchPaths(project, allScriptPaths(project), query, caseSensitive)
     }
 
-    fun searchWithinResults(projectId: String, query: String, paths: List<String>, caseSensitive: Boolean): SearchResponse {
+    fun searchWithinResults(
+        projectId: String,
+        query: String,
+        paths: List<String>,
+        caseSensitive: Boolean,
+    ): SearchResponse = lock.withLock {
         require(query.isNotEmpty()) { "Filter text cannot be empty" }
-        return searchPaths(projectDir(projectId), paths.distinct(), query, caseSensitive)
+        val project = projectDir(projectId)
+        searchPaths(project, paths.distinct(), query, caseSensitive)
     }
 
+    /**
+     * Replace All stages every changed file before committing any target. A failed rollback
+     * leaves its backup on disk and reports the exact recovery paths instead of hiding errors.
+     */
     fun replaceInResults(
         projectId: String,
         query: String,
@@ -211,323 +295,676 @@ class LocalFfdecEngine(private val context: Context) {
     ): ReplaceResult = lock.withLock {
         require(query.isNotEmpty()) { "Search text cannot be empty" }
         require(paths.size <= MAX_REPLACE_FILES) { "Too many files selected for one Replace All transaction" }
+
         val project = projectDir(projectId)
         val staged = mutableListOf<StagedFile>()
-        var replacements = 0
+        val committed = mutableListOf<StagedFile>()
         var transactionCommitted = false
+        var replacements = 0
+
         try {
             for (path in paths.distinct()) {
                 val source = safeScriptFile(project, path)
                 if (source.length() > MAX_AS_FILE_BYTES) throw EngineException("${source.name} is larger than 3 MiB")
                 val original = source.readText(Charsets.UTF_8)
-                val result = As3TextOps.replaceAllCounted(original, query, replacement, caseSensitive)
-                if (result.second == 0) continue
+                val (changedText, count) = As3TextOps.replaceAllCounted(original, query, replacement, caseSensitive)
+                if (count == 0) continue
+
                 val stage = File(source.parentFile, ".${source.name}.${UUID.randomUUID()}.stage")
                 val backup = File(source.parentFile, ".${source.name}.${UUID.randomUUID()}.backup")
-                FileOutputStream(stage).use { out -> out.write(result.first.toByteArray(Charsets.UTF_8)); out.fd.sync() }
-                staged += StagedFile(source, stage, backup)
-                replacements += result.second
-            }
-            var committed = 0
-            try {
-                for (item in staged) {
-                    atomicMove(item.target, item.backup)
-                    try {
-                        atomicMove(item.stage, item.target)
-                        committed++
-                    } catch (t: Throwable) {
-                        atomicMove(item.backup, item.target)
-                        throw t
+                try {
+                    FileOutputStream(stage).use { output ->
+                        output.write(changedText.toByteArray(Charsets.UTF_8))
+                        output.fd.sync()
                     }
+                    staged += StagedFile(source, stage, backup)
+                    replacements += count
+                } catch (failure: Throwable) {
+                    stage.delete()
+                    throw failure
                 }
-            } catch (commitError: Throwable) {
-                staged.take(committed).asReversed().forEach { item ->
-                    runCatching { item.target.delete(); atomicMove(item.backup, item.target) }
-                }
-                throw EngineException("Replace All was rolled back because a file could not be committed: ${commitError.message}")
             }
+
+            for (item in staged) {
+                atomicMove(item.target, item.backup)
+                try {
+                    atomicMove(item.stage, item.target)
+                    committed += item
+                } catch (commitFailure: Throwable) {
+                    try {
+                        if (item.backup.exists()) atomicMove(item.backup, item.target)
+                    } catch (restoreFailure: Throwable) {
+                        throw EngineException(
+                            "Replace All failed and the current file could not be restored. Backup preserved at " +
+                                "${item.backup.absolutePath}; restore error: ${restoreFailure.message}"
+                        )
+                    }
+                    throw commitFailure
+                }
+            }
+
             transactionCommitted = true
-            // Any saved editor draft for these result files is now stale relative to the
-            // committed Replace All output. Remove it so reopening cannot resurrect old text.
-            paths.distinct().forEach { path -> runCatching { draftFile(project, path).delete() } }
+            staged.forEach { item -> runCatching { draftFile(project, item.target.relativeTo(File(project, "export")).invariantSeparatorsPath).delete() } }
             touchProject(project)
             ReplaceResult(replacements, staged.size)
+        } catch (failure: Throwable) {
+            if (!transactionCommitted && committed.isNotEmpty()) {
+                val rollbackFailures = mutableListOf<String>()
+                for (item in committed.asReversed()) {
+                    try {
+                        if (item.target.exists() && !item.target.delete()) {
+                            throw IOException("Could not remove the newly committed file")
+                        }
+                        if (item.backup.exists()) atomicMove(item.backup, item.target)
+                    } catch (rollbackFailure: Throwable) {
+                        rollbackFailures += "${item.target.absolutePath} (backup: ${item.backup.absolutePath}): ${rollbackFailure.message}"
+                    }
+                }
+                if (rollbackFailures.isNotEmpty()) {
+                    throw EngineException(
+                        "Replace All failed and rollback was incomplete. Do not delete the preserved backup files:\n" +
+                            rollbackFailures.joinToString("\n") + "\nOriginal error: ${failure.message}"
+                    )
+                }
+            }
+            throw failure
         } finally {
-            staged.forEach {
-                it.stage.delete()
-                if (transactionCommitted || !it.backup.exists()) it.backup.delete()
+            staged.forEach { item ->
+                item.stage.delete()
+                if (transactionCommitted || !item.backup.exists()) item.backup.delete()
             }
         }
     }
 
+    /**
+     * Build always starts from source.swf, never from a previous rebuilt output. Only files
+     * whose SHA-256 differs from the original export snapshot are passed through the importer.
+     */
     fun buildSwf(projectId: String): File = lock.withLock {
         requireEngineReady()
         val project = projectDir(projectId)
         val source = File(project, "source.swf")
-        val export = File(project, "export")
-        if (!source.isFile || !File(export, "scripts").isDirectory) throw EngineException("Project is incomplete; reopen the source SWF")
+        val exportRoot = File(project, "export")
+        val scriptsRoot = File(exportRoot, "scripts")
+        if (!source.isFile || !scriptsRoot.isDirectory) {
+            throw EngineException("Project is incomplete; reopen the source SWF")
+        }
+        validateSwf(source)
+
+        val currentHashes = scriptHashes(exportRoot)
+        if (currentHashes.isEmpty()) throw EngineException("The project contains no exported AS3 source files")
+        val baseline = readOriginalSnapshot(project)
+        val deleted = baseline.keys - currentHashes.keys
+        if (deleted.isNotEmpty()) {
+            throw EngineException(
+                "Deleting AS3 class files is not supported by this importer. Restore these files first:\n" +
+                    deleted.sorted().take(12).joinToString("\n")
+            )
+        }
+        val changedPaths = currentHashes.keys.filter { path -> baseline[path] != currentHashes[path] }
+
         val output = File(project, "rebuilt-${UUID.randomUUID()}.swf")
-        val result = runFfdec(
-            listOf("-onerror", "abort", "-importScript", guestPath(source), guestPath(output), guestPath(export)),
-            timeoutSeconds = 1200,
-        )
-        if (result.exitCode != 0) {
-            output.delete()
-            throw EngineException(formatFfdecError("FFDec could not rebuild this SWF", result))
-        }
-        if (!output.isFile || output.length() < 8) {
-            output.delete()
-            throw EngineException("FFDec did not produce a valid output file")
-        }
-        validateSwf(output)
-        touchProject(project)
-        output
-    }
-
-    private data class StagedFile(val target: File, val stage: File, val backup: File)
-    private data class ProcessResult(val exitCode: Int, val output: String)
-
-    private fun installRootfs(expectedSha: String, runtimeVersion: String, expectedUncompressedBytes: Long) {
-        val compressedBytes = try {
-            context.assets.openFd("engine/rootfs.tar.gz").use { it.length }
-        } catch (e: Exception) {
-            throw EngineException("The bundled rootfs must be stored uncompressed inside the APK assets: ${e.message}")
-        }
-        // During first-run installation both the compressed archive in cacheDir and the
-        // extracted staging tree in filesDir coexist. Keep additional headroom for metadata,
-        // temporary X11 files and the previous runtime during upgrades.
-        // During a runtime upgrade the currently working tree is retained until
-        // the replacement has been verified and activated, so include its actual
-        // on-disk file size in the capacity calculation as well.
-        val previousRuntimeBytes = if (rootfs.isDirectory) {
-            rootfs.walkTopDown().filter { it.isFile && !it.isSymbolicLink() }.sumOf { it.length() }
-        } else 0L
-        val requiredBytes = compressedBytes + expectedUncompressedBytes + previousRuntimeBytes + INSTALL_HEADROOM_BYTES
-        val free = StatFs(context.filesDir.absolutePath).availableBytes
-        if (free < requiredBytes) {
-            val requiredMiB = (requiredBytes + MIB - 1) / MIB
-            val freeMiB = free / MIB
-            throw EngineException("Installing the offline FFDec runtime needs about $requiredMiB MiB free; this device currently has $freeMiB MiB available")
-        }
-        val archive = File(cacheRoot, "rootfs-${UUID.randomUUID()}.tar.gz")
-        val staging = File(engineRoot, "rootfs-installing-${UUID.randomUUID()}")
+        val temp = File(project, ".${output.name}.${UUID.randomUUID()}.tmp")
         try {
-            val digest = MessageDigest.getInstance("SHA-256")
-            context.assets.open("engine/rootfs.tar.gz").use { input ->
-                DigestInputStream(BufferedInputStream(input), digest).use { hashed ->
-                    FileOutputStream(archive).use { out ->
-                        val buffer = ByteArray(128 * 1024)
-                        while (true) {
-                            val n = hashed.read(buffer)
-                            if (n < 0) break
-                            out.write(buffer, 0, n)
-                        }
-                        out.fd.sync()
-                    }
+            if (changedPaths.isEmpty()) {
+                copyAndSync(source, temp)
+            } else {
+                val swf = loadSwf(source)
+                val packs = as3Packs(swf)
+                if (packs.isEmpty()) throw EngineException("The original SWF no longer contains AS3 packages")
+
+                val importReport = importScripts(swf, packs, exportRoot)
+                // The proven FFDec integration explicitly marks each owning ABC tag and
+                // the SWF itself modified after AS3 import. Some importer paths update
+                // code structures without propagating the modified flag to the container.
+                val modifiedReport = markSwfModified(swf)
+                writeSwf(swf, temp)
+                validateSwf(temp)
+                if (sha256(source) == sha256(temp)) {
+                    throw EngineException(
+                        "FFDec importer returned without changing the SWF bytes. " +
+                            "The modified scripts were not applied.\n$importReport\n$modifiedReport"
+                    )
+                }
+
+                // Parsing the generated output catches truncated or structurally unreadable SWFs.
+                val rebuiltSwf = loadSwf(temp)
+                val rebuiltPacks = as3Packs(rebuiltSwf)
+                if (rebuiltPacks.isEmpty()) {
+                    throw EngineException("The rebuilt SWF is readable, but its AS3 packages are missing")
                 }
             }
-            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-            if (!actualSha.equals(expectedSha, ignoreCase = true)) throw EngineException("Bundled runtime checksum does not match its manifest")
-            extractTarGz(archive, staging, expectedUncompressedBytes)
-            val required = listOf(
-                File(staging, "opt/ffdec/ffdec.jar"),
-                File(staging, "opt/java/openjdk/bin/java"),
-                File(staging, "usr/bin/xvfb-run"),
-            )
-            required.forEach { if (!it.exists()) throw EngineException("The bundled Linux runtime is incomplete: ${it.path}") }
-            File(staging, ".flashforge-runtime").writeText("$runtimeVersion\n$expectedSha")
-            // Commit the freshly verified rootfs without discarding the previous working
-            // runtime until the new directory has been activated successfully.
-            val previous = File(engineRoot, "rootfs-previous-${UUID.randomUUID()}")
-            val hadPrevious = rootfs.exists()
-            if (hadPrevious && !rootfs.renameTo(previous)) {
-                throw EngineException("Could not move the previous FFDec runtime aside")
+
+            validateSwf(temp)
+            atomicMove(temp, output)
+            touchProject(project)
+            output
+        } catch (failure: Throwable) {
+            temp.delete()
+            output.delete()
+            throw failure
+        } finally {
+            temp.delete()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // FFDec direct-Java bridge
+    // -------------------------------------------------------------------------
+
+    private fun loadSwf(file: File): Any {
+        validateSwf(file)
+        val type = Class.forName(SWF_CLASS)
+        val constructor = type.getConstructor(InputStream::class.java, Boolean::class.javaPrimitiveType)
+        return FileInputStream(file).use { input ->
+            try {
+                constructor.newInstance(input, true)
+            } catch (failure: Throwable) {
+                throw EngineException("FFDec could not parse ${file.name}: ${rootCause(failure).message}")
+            }
+        }
+    }
+
+    private fun as3Packs(swf: Any): List<Any> {
+        val value = invokeNoArgs(swf, "getAS3Packs")
+            ?: throw EngineException("This FFDec build does not expose SWF.getAS3Packs()")
+        val list = value as? List<*> ?: throw EngineException("FFDec returned an unexpected AS3 package collection")
+        return list.filterNotNull()
+    }
+
+    private fun classEntries(packs: List<Any>): List<ClassEntry> {
+        val result = mutableListOf<ClassEntry>()
+        val seen = HashSet<String>()
+        for (pack in packs) {
+            val classPath = runCatching { invokeNoArgs(pack, "getClassPath") }.getOrNull() ?: continue
+            val simple = runCatching { readPublicField(classPath, "className") as? String }.getOrNull()
+                ?.takeIf(::isSafeClassSegment) ?: continue
+            val packageName = runCatching { readPublicField(classPath, "packageStr")?.toString().orEmpty() }.getOrDefault("")
+            if (packageName.isNotBlank() && packageName.split('.').any { !isSafeClassSegment(it) }) continue
+            val full = if (packageName.isBlank()) simple else "$packageName.$simple"
+            if (seen.add(full)) result += ClassEntry(full, simple, packageName, pack)
+        }
+        return result.sortedBy { it.fullName }
+    }
+
+    private fun exportScripts(swf: Any, exportRoot: File, packs: List<Any>): String {
+        exportRoot.deleteRecursively()
+        exportRoot.mkdirs()
+        val log = StringBuilder()
+        val scriptExporter = runCatching { Class.forName(SCRIPT_EXPORTER_CLASS) }.getOrNull()
+        val settingsClass = runCatching { Class.forName(SCRIPT_EXPORT_SETTINGS_CLASS) }.getOrNull()
+        val mode = runCatching { scriptExportMode() }.getOrNull()
+
+        if (scriptExporter != null && settingsClass != null && mode != null) {
+            val exporter = instantiateWithDefaults(scriptExporter)
+            val settings = instantiateWithDefaults(settingsClass)
+            if (exporter != null && settings != null) {
+                val pools = listOf(
+                    listOf(swf, exportRoot.absolutePath, exportRoot, settings, mode, null),
+                    listOf(swf, exportRoot, exportRoot.absolutePath, settings, mode, null),
+                )
+                var success: InvocationResult? = null
+                for (pool in pools) {
+                    val result = invokeCompatible(scriptExporter, exporter, "exportScripts", pool)
+                    if (result.invoked) {
+                        success = result
+                        break
+                    }
+                    if (result.failure.isNotBlank()) log.append(result.failure).append('\n')
+                }
+                if (success != null) {
+                    log.append("ScriptExporter: ").append(success.signature).append('\n')
+                } else {
+                    log.append("ScriptExporter did not match a callable method.\n")
+                }
+            } else {
+                log.append("Could not instantiate ScriptExporter or ScriptExportSettings.\n")
+            }
+        }
+
+        // The reference implementation uses toSource() as fallback. Here it also fills
+        // missing files from a partial ScriptExporter result, without overwriting files
+        // already exported by the official exporter.
+        val entries = classEntries(packs)
+        val scriptsRoot = File(exportRoot, "scripts")
+        var fallbackCount = 0
+        for ((index, entry) in entries.withIndex()) {
+            val expected = classScriptFile(scriptsRoot, entry)
+            if (expected.isFile && expected.length() > 0L) continue
+            val source = try {
+                sourceForClass(swf, entry)
+            } catch (failure: Throwable) {
+                log.append("Fallback failed for ").append(entry.fullName).append(": ")
+                    .append(rootCause(failure).message).append('\n')
+                null
+            }
+            if (source.isNullOrBlank() || source.startsWith("// AS3 unavailable")) continue
+            expected.parentFile?.mkdirs()
+            atomicWriteText(expected, source)
+            fallbackCount++
+            if (index % 25 == 0) log.append("Fallback exported ").append(entry.fullName).append('\n')
+        }
+
+        val exportedCount = countAsFiles(scriptsRoot)
+        log.append("FFDec classes: ").append(entries.size)
+            .append(" · script files: ").append(exportedCount)
+            .append(" · fallback files: ").append(fallbackCount)
+        return log.toString()
+    }
+
+    private fun classScriptFile(scriptsRoot: File, entry: ClassEntry): File {
+        val packagePath = entry.packageName.replace('.', File.separatorChar)
+        val candidate = if (packagePath.isBlank()) File(scriptsRoot, "${entry.simpleName}.as")
+        else File(File(scriptsRoot, packagePath), "${entry.simpleName}.as")
+        val root = scriptsRoot.canonicalFile.toPath()
+        val canonical = candidate.canonicalFile.toPath()
+        if (!canonical.startsWith(root)) throw EngineException("FFDec class path escaped the export directory")
+        return candidate
+    }
+
+    private fun sourceForClass(swf: Any, entry: ClassEntry): String? {
+        val writer = createTextWriter() ?: return null
+        val mode = scriptExportMode()
+        val abcIndex = runCatching { invokeNoArgs(swf, "getLocalAbcIndex") }.getOrNull()
+            ?: runCatching { invokeNoArgs(swf, "getAbcIndex") }.getOrNull()
+        val convertData = runCatching {
+            instantiateWithDefaults(Class.forName(CONVERT_DATA_CLASS))
+        }.getOrNull()
+
+        val methods = entry.pack.javaClass.methods.filter { it.name == "toSource" }
+            .sortedBy { it.parameterTypes.size }
+        for (method in methods) {
+            val args = arrayOfNulls<Any>(method.parameterTypes.size)
+            for (i in method.parameterTypes.indices) {
+                val parameter = method.parameterTypes[i]
+                args[i] = when {
+                    abcIndex != null && parameter.isInstance(abcIndex) -> abcIndex
+                    parameter.isInstance(writer) -> writer
+                    parameter.isInstance(mode) -> mode
+                    convertData != null && parameter.isInstance(convertData) -> convertData
+                    java.util.List::class.java.isAssignableFrom(parameter) -> ArrayList<Any>()
+                    parameter.isPrimitive -> primitiveDefault(parameter)
+                    else -> null
+                }
             }
             try {
-                if (!staging.renameTo(rootfs)) throw EngineException("Could not activate the extracted FFDec runtime")
-            } catch (commitError: Throwable) {
-                if (hadPrevious && previous.exists() && !previous.renameTo(rootfs)) {
-                    throw EngineException("Runtime update failed and the previous runtime could not be restored: ${commitError.message}")
-                }
-                throw commitError
+                method.isAccessible = true
+                val result = method.invoke(entry.pack, *args)
+                val text = (result as? String)?.takeIf { it.isNotBlank() } ?: writer.toString()
+                if (text.isNotBlank()) return text
+            } catch (_: Throwable) {
+                // Try another overload. The exporter path remains the primary path.
             }
-            previous.deleteRecursively()
-        } finally {
-            archive.delete()
-            staging.deleteRecursively()
         }
+
+        return null
     }
 
-    private fun extractTarGz(archive: File, destination: File, expectedUncompressedBytes: Long) {
-        destination.mkdirs()
-        val rootCanonical = destination.canonicalFile
-        val dirsToChmod = mutableListOf<Pair<File, Int>>()
-        var extractedFileBytes = 0L
-        GzipCompressorInputStream(BufferedInputStream(FileInputStream(archive))).use { gzip ->
-            TarArchiveInputStream(gzip).use { tar ->
-                while (true) {
-                    val entry = tar.nextTarEntry ?: break
-                    val raw = entry.name.removePrefix("./")
-                    if (raw.isBlank() || raw == ".") continue
-                    val normalized = java.nio.file.Paths.get(raw).normalize()
-                    if (normalized.isAbsolute() || normalized.startsWith("..") || raw.contains('\\') || raw.contains('\u0000')) {
-                        throw EngineException("Unsafe path found in the bundled runtime archive")
+    private fun createTextWriter(): Any? {
+        for (name in WRITER_CLASSES) {
+            val type = runCatching { Class.forName(name) }.getOrNull() ?: continue
+            val constructors = type.declaredConstructors.sortedWith(
+                compareBy<Constructor<*>>({ it.parameterCount }, { it.toGenericString() })
+            )
+            for (constructor in constructors) {
+                val args = arrayOfNulls<Any>(constructor.parameterCount)
+                for (index in constructor.parameterTypes.indices) {
+                    val parameter = constructor.parameterTypes[index]
+                    args[index] = when {
+                        parameter == StringBuilder::class.java -> StringBuilder()
+                        parameter.isPrimitive && parameter.name == "int" -> 4
+                        parameter.isPrimitive -> primitiveDefault(parameter)
+                        else -> null
                     }
-                    val output = File(destination, normalized.toString()).absoluteFile
-                    if (!output.canonicalFile.toPath().startsWith(rootCanonical.toPath()) && !entry.isSymbolicLink) {
-                        throw EngineException("Runtime archive entry escaped its extraction directory")
-                    }
-                    when {
-                        entry.isDirectory -> {
-                            output.mkdirs()
-                            dirsToChmod.add(output to (entry.mode.toInt() and 0x1ff))
-                        }
-                        entry.isSymbolicLink -> {
-                            output.parentFile?.mkdirs()
-                            val rawTarget = java.nio.file.Paths.get(entry.linkName)
-                            // Tar stores absolute symlinks relative to the guest root. Convert
-                            // them to a host-relative path so extraction never touches / on Android.
-                            val targetInsideRoot = if (rawTarget.isAbsolute()) {
-                                File(destination, rawTarget.toString().removePrefix("/"))
-                            } else {
-                                File(output.parentFile, entry.linkName)
-                            }.canonicalFile
-                            if (!targetInsideRoot.toPath().startsWith(rootCanonical.toPath())) {
-                                throw EngineException("Runtime archive symlink escaped its extraction directory")
-                            }
-                            val storedTarget = if (rawTarget.isAbsolute()) {
-                                output.parentFile.toPath().relativize(targetInsideRoot.toPath()).toString()
-                            } else {
-                                entry.linkName
-                            }
-                            if (output.exists() || output.isSymbolicLink()) output.delete()
-                            Os.symlink(storedTarget, output.absolutePath)
-                        }
-                        entry.isLink -> {
-                            val rawTarget = java.nio.file.Paths.get(entry.linkName.removePrefix("./"))
-                            val targetInsideRoot = if (rawTarget.isAbsolute()) {
-                                File(destination, rawTarget.toString().removePrefix("/"))
-                            } else {
-                                File(destination, rawTarget.toString())
-                            }.canonicalFile
-                            if (!targetInsideRoot.toPath().startsWith(rootCanonical.toPath())) throw EngineException("Unsafe hard link in runtime archive")
-                            output.parentFile?.mkdirs()
-                            java.nio.file.Files.createLink(output.toPath(), targetInsideRoot.toPath())
-                        }
-                        entry.isFile -> {
-                            extractedFileBytes += entry.size
-                            if (extractedFileBytes > expectedUncompressedBytes + TAR_SIZE_TOLERANCE_BYTES) {
-                                throw EngineException("Runtime archive expanded beyond the size declared in its manifest")
-                            }
-                            output.parentFile?.mkdirs()
-                            FileOutputStream(output).use { out ->
-                                val buffer = ByteArray(128 * 1024)
-                                while (true) {
-                                    val n = tar.read(buffer)
-                                    if (n < 0) break
-                                    out.write(buffer, 0, n)
-                                }
-                            }
-                            Os.chmod(output.absolutePath, entry.mode.toInt() and 0x1ff)
-                        }
-                    }
+                }
+                try {
+                    constructor.isAccessible = true
+                    val writer = constructor.newInstance(*args)
+                    if (writer != null) return writer
+                } catch (_: Throwable) {
+                    // Try another FFDec writer constructor.
                 }
             }
         }
-        dirsToChmod.asReversed().forEach { (dir, mode) -> if (dir.exists() && !dir.isSymbolicLink()) Os.chmod(dir.absolutePath, mode) }
-        File(destination, "tmp").mkdirs()
-        Os.chmod(File(destination, "tmp").absolutePath, 0x1ff)
+        return null
     }
 
-    private fun runFfdec(args: List<String>, timeoutSeconds: Long): ProcessResult {
-        val proot = File(context.applicationInfo.nativeLibraryDir, "libproot.so")
-        val loader = File(context.applicationInfo.nativeLibraryDir, "libproot-loader.so")
-        if (!proot.isFile || !loader.isFile) throw EngineException("The Android PRoot runtime is missing for this device ABI. Install the matching FlashForge APK (armeabi-v7a, arm64-v8a, or x86_64).")
-        val command = mutableListOf(
-            proot.absolutePath,
-            "--link2symlink",
-            "--sysvipc",
-            "--kill-on-exit",
-            "-0",
-            "-r", rootfs.absolutePath,
-            "-w", "/workspace",
-            "-b", "/dev:/dev",
-            "-b", "/proc:/proc",
-            "-b", "${cacheRoot.absolutePath}:/tmp",
-            "-b", "${projectsRoot.absolutePath}:/workspace",
-            "/usr/bin/xvfb-run", "-a", "-s", "-screen 0 1280x900x24",
-            "/opt/java/openjdk/bin/java",
-            "-Xms64m", "-Xmx${heapLimitMb()}m",
-            "-Djava.awt.headless=false",
-            "-Duser.home=/root",
-            "-Djava.io.tmpdir=/tmp",
-            "-jar", "/opt/ffdec/ffdec.jar", "-cli",
+    private fun scriptExportMode(): Any {
+        val type = Class.forName(SCRIPT_EXPORT_MODE_CLASS)
+        val constants = type.enumConstants ?: throw EngineException("FFDec ScriptExportMode is not an enum")
+        return constants.firstOrNull { it.toString() == "AS" }
+            ?: throw EngineException("FFDec ScriptExportMode.AS is unavailable")
+    }
+
+    private fun importScripts(swf: Any, packs: List<Any>, exportRoot: File): String {
+        val replacer = createAs3Replacer()
+            ?: throw EngineException("FFDec AS3 replacer could not be created")
+        val swfs = listOf(swf)
+        val scriptsDir = File(exportRoot, "scripts")
+        val importerNames = IMPORTER_CLASSES
+        val attempts = mutableListOf<String>()
+
+        for (className in importerNames) {
+            val importerClass = runCatching { Class.forName(className) }.getOrNull() ?: continue
+            val instance = instantiateWithDefaults(importerClass)
+            if (instance == null && importerClass.methods.none { it.name == "importScripts" && Modifier.isStatic(it.modifiers) }) {
+                attempts += "$className: no usable constructor"
+                continue
+            }
+
+            val pools = listOf(
+                listOf(replacer, exportRoot.absolutePath, packs, swfs, swf, scriptsDir.absolutePath, scriptsDir),
+                listOf(replacer, exportRoot, packs, swfs, swf, scriptsDir.absolutePath, scriptsDir),
+                listOf(replacer, scriptsDir.absolutePath, packs, swfs, swf, exportRoot.absolutePath, exportRoot),
+                listOf(replacer, scriptsDir, packs, swfs, swf, exportRoot.absolutePath, exportRoot),
+                listOf(replacer, exportRoot.absolutePath, swfs, packs, swf, scriptsDir.absolutePath, scriptsDir),
+                listOf(replacer, exportRoot, swfs, packs, swf, scriptsDir.absolutePath, scriptsDir),
+            )
+            for (pool in pools) {
+                val result = invokeCompatible(importerClass, instance, "importScripts", pool)
+                if (result.invoked) {
+                    return "AS3 importer: $className.${result.signature}"
+                }
+                if (result.failure.isNotBlank()) attempts += result.failure
+            }
+        }
+
+        throw EngineException(
+            "No compatible FFDec AS3ScriptImporter.importScripts signature succeeded.\n" +
+                attempts.distinct().takeLast(20).joinToString("\n")
         )
-        command += args
-        val processBuilder = ProcessBuilder(command).redirectErrorStream(true)
-        val env = processBuilder.environment()
-        // Android injects host variables into app processes. Use a minimal host
-        // environment; native dependencies resolve via DT_RUNPATH=$ORIGIN and no
-        // Bionic LD_LIBRARY_PATH/LD_PRELOAD is passed into the glibc guest.
-        env.clear()
-        env["PROOT_LOADER"] = loader.absolutePath
-        env["PROOT_TMP_DIR"] = File(cacheRoot, "proot-tmp").apply { mkdirs() }.absolutePath
-        // These two Android runtime paths are part of Termux's minimal PRoot
-        // host environment; they are not dynamic-library search paths and do
-        // not expose Android Bionic libraries to the Debian/glibc guest.
-        env["ANDROID_ROOT"] = "/system"
-        env["ANDROID_DATA"] = "/data"
-        env["HOME"] = "/root"
-        env["TMPDIR"] = "/tmp"
-        env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-        env["LANG"] = "C.UTF-8"
-        env["LC_ALL"] = "C.UTF-8"
-        env["TZ"] = "UTC"
-        val process = try { processBuilder.start() } catch (e: IOException) {
-            throw EngineException("Could not launch the local PRoot runtime: ${e.message}")
-        }
-        val output = StringBuilder()
-        val drain = Thread {
-            process.inputStream.bufferedReader().useLines { lines ->
-                lines.forEach { line ->
-                    synchronized(output) {
-                        output.append(line).append('\n')
-                        if (output.length > MAX_LOG_CHARS) output.delete(0, output.length - MAX_LOG_CHARS)
-                    }
+    }
+
+    private fun createAs3Replacer(): Any? {
+        for (className in REPLACER_FACTORY_CLASSES) {
+            val factory = runCatching { Class.forName(className) }.getOrNull() ?: continue
+            val methods = factory.methods.filter {
+                Modifier.isStatic(it.modifiers) && it.parameterCount == 0 &&
+                    (it.name.contains("replacer", true) || it.returnType.simpleName.contains("replacer", true))
+            }
+            for (method in methods) {
+                try {
+                    method.isAccessible = true
+                    val value = method.invoke(null)
+                    if (value != null) return value
+                } catch (_: Throwable) {
+                    // Try another factory method.
                 }
             }
-        }.apply { isDaemon = true; start() }
-        val finished = try {
-            process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
-        } catch (interrupted: InterruptedException) {
-            process.destroy()
-            if (!process.waitFor(2, TimeUnit.SECONDS)) process.destroyForcibly()
-            Thread.currentThread().interrupt()
-            throw EngineException("FFDec process was interrupted and has been stopped")
+            // Some FFDec builds expose a generic zero-argument factory method whose
+            // name/return type does not contain "replacer". Preserve the proven
+            // fallback, but only within the explicitly named ReplacerFactory class.
+            for (method in factory.methods.filter { Modifier.isStatic(it.modifiers) && it.parameterCount == 0 }) {
+                try {
+                    method.isAccessible = true
+                    val value = method.invoke(null)
+                    if (value != null && value.javaClass.name.contains("replacer", ignoreCase = true)) return value
+                } catch (_: Throwable) {
+                    // Continue through the known factory methods.
+                }
+            }
         }
-        if (!finished) {
-            process.destroy()
-            if (!process.waitFor(3, TimeUnit.SECONDS)) process.destroyForcibly()
-            drain.join(1000)
-            throw EngineException("FFDec timed out after $timeoutSeconds seconds")
+        for (className in REPLACER_IMPLEMENTATION_CLASSES) {
+            val type = runCatching { Class.forName(className) }.getOrNull() ?: continue
+            val instance = instantiateWithDefaults(type)
+            if (instance != null) return instance
         }
-        drain.join(1500)
-        val text = synchronized(output) { output.toString() }
-        return ProcessResult(process.exitValue(), text)
+        return null
     }
 
-    private fun checkNativeRuntime() {
-        val dir = File(context.applicationInfo.nativeLibraryDir)
-        val proot = File(dir, "libproot.so")
-        val loader = File(dir, "libproot-loader.so")
-        val dependencies = listOf(File(dir, "libtalloc.so"), File(dir, "libandroid-shmem.so"))
-        if (!proot.isFile || !loader.isFile || dependencies.any { !it.isFile }) {
-            throw EngineException("This APK is missing part of the PRoot native runtime for this CPU architecture. Reinstall the matching armeabi-v7a, arm64-v8a, or x86_64 build.")
+    /**
+     * Invoke a named FFDec method using unique, type-compatible candidates. Candidate order
+     * is deliberate for overloads containing two Lists (packages first, SWFs second).
+     */
+    private fun invokeCompatible(
+        owner: Class<*>,
+        receiver: Any?,
+        methodName: String,
+        candidates: List<Any?>,
+    ): InvocationResult {
+        val methods = owner.methods.filter { it.name == methodName }
+            .sortedWith(compareBy<Method>({ mapArguments(it, candidates)?.second ?: Int.MAX_VALUE }, { -it.parameterCount }, { it.toGenericString() }))
+        val failures = mutableListOf<String>()
+
+        for (method in methods) {
+            if (!Modifier.isStatic(method.modifiers) && receiver == null) continue
+            val mapping = mapArguments(method, candidates) ?: continue
+            val args = mapping.first
+            try {
+                method.isAccessible = true
+                val value = method.invoke(if (Modifier.isStatic(method.modifiers)) null else receiver, *args)
+                if (value is Boolean && !value) {
+                    failures += "${method.toGenericString()} returned false"
+                    continue
+                }
+                return InvocationResult(true, value, method.toGenericString())
+            } catch (failure: Throwable) {
+                failures += "${method.toGenericString()}: ${rootCause(failure).message ?: rootCause(failure).javaClass.simpleName}"
+            }
+        }
+
+        val summary = if (failures.isEmpty()) {
+            "No compatible public method found: ${owner.name}.$methodName"
+        } else failures.takeLast(8).joinToString("\n")
+        return InvocationResult(false, failure = summary)
+    }
+
+    private fun mapArguments(method: Method, candidates: List<Any?>): Pair<Array<Any?>, Int>? {
+        val used = BooleanArray(candidates.size)
+        val args = arrayOfNulls<Any>(method.parameterCount)
+        var missing = 0
+
+        for (index in method.parameterTypes.indices) {
+            val parameter = wrapPrimitive(method.parameterTypes[index])
+            val matches = candidates.indices.filter { candidateIndex ->
+                val value = candidates[candidateIndex]
+                !used[candidateIndex] && value != null && parameter.isAssignableFrom(value.javaClass)
+            }.sortedWith(compareByDescending<Int> { candidateIndex ->
+                val value = candidates[candidateIndex]!!
+                when {
+                    parameter == value.javaClass -> 100
+                    parameter == Any::class.java -> 0
+                    else -> 50
+                }
+            }.thenBy { it })
+
+            val selected = matches.firstOrNull()
+            if (selected != null) {
+                used[selected] = true
+                args[index] = candidates[selected]
+            } else if (method.parameterTypes[index].isPrimitive) {
+                args[index] = primitiveDefault(method.parameterTypes[index])
+                missing++
+            } else {
+                // FFDec uses nullable progress/configuration callbacks in some overloads.
+                args[index] = null
+                missing++
+            }
+        }
+
+        // Avoid overloads that would have to guess most of their required object arguments.
+        if (missing > 1) return null
+        return args to missing
+    }
+
+    private fun instantiateWithDefaults(type: Class<*>): Any? {
+        val constructors = type.declaredConstructors.sortedWith(
+            compareBy<Constructor<*>>({ it.parameterCount }, { it.toGenericString() })
+        )
+        for (constructor in constructors) {
+            val args = arrayOfNulls<Any>(constructor.parameterCount)
+            var supported = true
+            for (index in constructor.parameterTypes.indices) {
+                val parameter = constructor.parameterTypes[index]
+                args[index] = when {
+                    parameter == String::class.java -> ""
+                    parameter.isPrimitive -> primitiveDefault(parameter)
+                    parameter.isEnum -> parameter.enumConstants?.firstOrNull()
+                    else -> null
+                }
+                if (parameter.isPrimitive && args[index] == null) supported = false
+            }
+            if (!supported) continue
+            try {
+                constructor.isAccessible = true
+                return constructor.newInstance(*args)
+            } catch (_: Throwable) {
+                // A no-arg or another defaultable constructor may still work.
+            }
+        }
+        return null
+    }
+
+    private fun primitiveDefault(type: Class<*>): Any? = when (type.name) {
+        "boolean" -> false
+        "int" -> 0
+        "long" -> 0L
+        "double" -> 0.0
+        "float" -> 0f
+        "short" -> 0.toShort()
+        "byte" -> 0.toByte()
+        "char" -> '\u0000'
+        else -> null
+    }
+
+    private fun wrapPrimitive(type: Class<*>): Class<*> = when (type.name) {
+        "boolean" -> java.lang.Boolean::class.java
+        "int" -> java.lang.Integer::class.java
+        "long" -> java.lang.Long::class.java
+        "double" -> java.lang.Double::class.java
+        "float" -> java.lang.Float::class.java
+        "short" -> java.lang.Short::class.java
+        "byte" -> java.lang.Byte::class.java
+        "char" -> java.lang.Character::class.java
+        else -> type
+    }
+
+    private fun invokeNoArgs(target: Any, methodName: String): Any? {
+        val method = target.javaClass.methods.firstOrNull { it.name == methodName && it.parameterCount == 0 }
+            ?: throw NoSuchMethodException("${target.javaClass.name}.$methodName()")
+        method.isAccessible = true
+        return try {
+            method.invoke(target)
+        } catch (failure: Throwable) {
+            throw rootCause(failure)
         }
     }
 
-    private fun requireEngineReady() {
-        if (!rootfs.resolve("opt/ffdec/ffdec.jar").isFile) throw EngineException("Local FFDec is not initialized. Open Engine Status and run the runtime check.")
+    private fun readPublicField(target: Any, fieldName: String): Any? {
+        val field = target.javaClass.getField(fieldName)
+        return field.get(target)
+    }
+
+    /** Propagate FFDec's modified flags from ABC parent tags up to the SWF. */
+    private fun markSwfModified(swf: Any): String {
+        val report = mutableListOf<String>()
+        var tagged = 0
+        val abcTags = runCatching { invokeNoArgs(swf, "getAbcList") as? List<*> }.getOrNull().orEmpty()
+        for (container in abcTags) {
+            if (container == null) continue
+            val abc = runCatching { invokeNoArgs(container, "getABC") }.getOrNull() ?: continue
+            val parentTag = runCatching { readPublicField(abc, "parentTag") }.getOrNull() ?: continue
+            val booleanCall = invokeCompatible(parentTag.javaClass, parentTag, "setModified", listOf(true))
+            val noArgCall = if (booleanCall.invoked) booleanCall else invokeCompatible(
+                parentTag.javaClass, parentTag, "setModified", emptyList(),
+            )
+            if (noArgCall.invoked) tagged++
+        }
+
+        val swfBoolean = invokeCompatible(swf.javaClass, swf, "setModified", listOf(true))
+        val swfNoArg = if (swfBoolean.invoked) swfBoolean else invokeCompatible(
+            swf.javaClass, swf, "setModified", emptyList(),
+        )
+        report += "Marked $tagged ABC parent tag(s) modified"
+        report += if (swfNoArg.invoked) "Marked SWF modified" else "SWF modified flag not exposed; importer must persist its changes"
+        return report.joinToString("; ")
+    }
+
+    private fun writeSwf(swf: Any, output: File) {
+        FileOutputStream(output).use { stream ->
+            val result = invokeCompatible(swf.javaClass, swf, "saveTo", listOf(stream))
+            if (!result.invoked) {
+                throw EngineException("FFDec could not save the rebuilt SWF:\n${result.failure}")
+            }
+            stream.fd.sync()
+        }
+    }
+
+    private fun classExists(name: String): Boolean = runCatching { Class.forName(name); true }.getOrDefault(false)
+
+    private fun rootCause(failure: Throwable): Throwable {
+        var current = failure
+        var depth = 0
+        while (depth < 20) {
+            val next = when (current) {
+                is InvocationTargetException -> current.targetException
+                else -> current.cause
+            } ?: break
+            if (next === current) break
+            current = next
+            depth++
+        }
+        return current
+    }
+
+    // -------------------------------------------------------------------------
+    // FlashForge project storage, drafts, search and safe file operations
+    // -------------------------------------------------------------------------
+
+    private fun cleanupLegacyLinuxRuntime(): String {
+        val legacyEngine = File(filesRoot, "engine")
+        val legacyCache = File(context.cacheDir, "ffdec-runtime")
+        var retained = false
+        for (directory in listOf(legacyEngine, legacyCache)) {
+            if (!directory.exists()) continue
+            if (directory.isSymbolicLink()) {
+                retained = true
+                continue
+            }
+            if (!directory.deleteRecursively() || directory.exists()) retained = true
+        }
+        return if (retained) " · legacy runtime cleanup pending" else " · legacy rootfs removed"
+    }
+
+    private fun migrateOriginalSnapshot(project: File, source: File) {
+        val migrationExport = File(project, ".ffdec-origin-migration-${UUID.randomUUID()}")
+        try {
+            val originalSwf = loadSwf(source)
+            val packs = as3Packs(originalSwf)
+            if (packs.isEmpty()) throw EngineException("Original source has no AS3 packages")
+            val report = exportScripts(originalSwf, migrationExport, packs)
+            if (countAsFiles(File(migrationExport, "scripts")) == 0) {
+                throw EngineException("Original SWF re-export produced no AS3 files: ${report.takeLast(3000)}")
+            }
+            writeOriginalSnapshot(project, migrationExport)
+        } catch (failure: Throwable) {
+            // Do not strand projects created by 1.4.3.x if the new exporter cannot
+            // reproduce their baseline exactly. An empty baseline marks every existing
+            // AS3 file as changed, so the first Build imports the saved legacy sources
+            // instead of silently copying source.swf and discarding the user's edits.
+            writeEmptyOriginalSnapshot(project)
+            atomicWriteText(
+                File(project, ORIGIN_MIGRATION_WARNING_FILE),
+                "Legacy baseline reconstruction failed: ${rootCause(failure).message ?: rootCause(failure).javaClass.simpleName}\n"
+            )
+        } finally {
+            migrationExport.deleteRecursively()
+        }
+    }
+
+    private fun writeEmptyOriginalSnapshot(project: File) {
+        val properties = Properties()
+        val target = originSnapshotFile(project)
+        val temp = File(project, ".${ORIGIN_SNAPSHOT_FILE}.${UUID.randomUUID()}.tmp")
+        try {
+            FileOutputStream(temp).use { output ->
+                properties.store(output, "Legacy project: import all available AS3 sources on first Build")
+                output.fd.sync()
+            }
+            atomicMove(temp, target)
+        } finally {
+            temp.delete()
+        }
     }
 
     private fun draftDirectory(project: File): File {
@@ -541,10 +978,65 @@ class LocalFfdecEngine(private val context: Context) {
     }
 
     private fun draftFile(project: File, relativePath: String): File {
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest(relativePath.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
+        val digest = sha256(relativePath.toByteArray(Charsets.UTF_8))
         return File(draftDirectory(project), "$digest.draft")
+    }
+
+    private fun originSnapshotFile(project: File): File = File(project, ORIGIN_SNAPSHOT_FILE)
+
+    private fun writeOriginalSnapshot(project: File, exportRoot: File) {
+        val hashes = scriptHashes(exportRoot)
+        if (hashes.isEmpty()) throw EngineException("Cannot record the original AS3 export because it contains no .as files")
+        val properties = Properties()
+        hashes.forEach { (path, hash) -> properties.setProperty(path, hash) }
+        val target = originSnapshotFile(project)
+        val temp = File(project, ".${ORIGIN_SNAPSHOT_FILE}.${UUID.randomUUID()}.tmp")
+        try {
+            FileOutputStream(temp).use { output ->
+                properties.store(output, "FlashForge original FFDec AS3 export hashes")
+                output.fd.sync()
+            }
+            atomicMove(temp, target)
+        } finally {
+            temp.delete()
+        }
+    }
+
+    private fun readOriginalSnapshot(project: File): Map<String, String> {
+        val file = originSnapshotFile(project)
+        if (!file.isFile || file.isSymbolicLink()) {
+            throw EngineException("The original AS3 snapshot is missing. Reopen this SWF project before rebuilding.")
+        }
+        val properties = Properties()
+        FileInputStream(file).use(properties::load)
+        val result = linkedMapOf<String, String>()
+        for (key in properties.stringPropertyNames()) {
+            val safePath = key.replace('\\', '/')
+            if (safePath.startsWith('/') || safePath.split('/').any { it == ".." || it.isBlank() } ||
+                !safePath.startsWith("scripts/") || !safePath.endsWith(".as", true)) {
+                throw EngineException("The original AS3 snapshot contains an unsafe path")
+            }
+            val hash = properties.getProperty(key)
+            if (!HASH_PATTERN.matches(hash)) throw EngineException("The original AS3 snapshot contains an invalid hash")
+            result[safePath] = hash
+        }
+        return result
+    }
+
+    private fun scriptHashes(exportRoot: File): Map<String, String> {
+        val scripts = File(exportRoot, "scripts")
+        if (!scripts.isDirectory) return emptyMap()
+        val result = linkedMapOf<String, String>()
+        scripts.walkTopDown().maxDepth(MAX_TREE_DEPTH)
+            .filter { it.isFile && !it.isSymbolicLink() && it.extension.equals("as", true) }
+            .sortedBy { it.relativeTo(exportRoot).invariantSeparatorsPath }
+            .forEach { file ->
+                // Snapshotting is streaming and must include large generated AS3 files even
+                // when the editor refuses to open them due to its 3 MiB text limit.
+                val relative = file.relativeTo(exportRoot).invariantSeparatorsPath
+                result[relative] = sha256(file)
+            }
+        return result
     }
 
     private fun touchProject(project: File) {
@@ -558,7 +1050,9 @@ class LocalFfdecEngine(private val context: Context) {
                     output.fd.sync()
                 }
                 atomicMove(temp, marker)
-            } finally { temp.delete() }
+            } finally {
+                temp.delete()
+            }
         }
     }
 
@@ -580,11 +1074,11 @@ class LocalFfdecEngine(private val context: Context) {
             if (project.name != activeProjectId && (age > MAX_PROJECT_AGE_MILLIS || project.name !in keep)) {
                 project.deleteRecursively()
             } else {
-                // A process can die while Android's CreateDocument picker is open.
-                // Retain recent exports briefly, then remove abandoned rebuild outputs.
                 project.listFiles().orEmpty()
-                    .filter { it.isFile && !it.isSymbolicLink() && it.name.startsWith("rebuilt-") &&
-                        it.extension.equals("swf", true) && now - it.lastModified() > ORPHAN_OUTPUT_AGE_MILLIS }
+                    .filter {
+                        it.isFile && !it.isSymbolicLink() && it.name.startsWith("rebuilt-") &&
+                            it.extension.equals("swf", true) && now - it.lastModified() > ORPHAN_OUTPUT_AGE_MILLIS
+                    }
                     .forEach { it.delete() }
             }
         }
@@ -592,42 +1086,71 @@ class LocalFfdecEngine(private val context: Context) {
 
     private fun projectDir(id: String): File {
         if (!PROJECT_ID.matches(id)) throw EngineException("Invalid project identifier")
+        if (projectsRoot.isSymbolicLink()) throw EngineException("Unsafe FlashForge projects directory")
         val base = projectsRoot.canonicalFile
-        val candidate = File(base, id).canonicalFile
+        val unresolved = File(base, id)
+        if (unresolved.isSymbolicLink()) throw EngineException("Symbolic project directories are not supported")
+        val candidate = unresolved.canonicalFile
         if (!candidate.toPath().startsWith(base.toPath())) throw EngineException("Invalid project directory")
         return candidate
     }
 
     private fun safeScriptFile(project: File, relative: String): File {
-        if (relative.isBlank() || relative.startsWith('/') || relative.contains('\\') || relative.contains('\u0000')) throw EngineException("Invalid ActionScript path")
+        if (relative.isBlank() || relative.startsWith('/') || relative.contains('\\') || relative.contains('\u0000')) {
+            throw EngineException("Invalid ActionScript path")
+        }
         val parts = relative.split('/')
-        if (parts.any { it.isBlank() || it == "." || it == ".." } || parts.firstOrNull() != "scripts" || !relative.endsWith(".as", ignoreCase = true)) {
+        if (parts.any { it.isBlank() || it == "." || it == ".." } ||
+            parts.firstOrNull() != "scripts" || !relative.endsWith(".as", ignoreCase = true)) {
             throw EngineException("Only AS3 source files inside export/scripts can be edited")
         }
-        val exportRoot = File(project, "export").canonicalFile
-        val scripts = File(exportRoot, "scripts").canonicalFile
+        if (project.isSymbolicLink()) throw EngineException("Unsafe project directory")
+        val projectRoot = project.canonicalFile
+        val exportPath = File(projectRoot, "export")
+        if (exportPath.isSymbolicLink()) throw EngineException("Symbolic export directories are not editable")
+        val exportRoot = exportPath.canonicalFile
+        if (!exportRoot.toPath().startsWith(projectRoot.toPath())) {
+            throw EngineException("The AS3 export directory escaped the project")
+        }
+        val scriptsPath = File(exportRoot, "scripts")
+        if (scriptsPath.isSymbolicLink()) throw EngineException("Symbolic AS3 directories are not editable")
+        val scripts = scriptsPath.canonicalFile
+        if (!scripts.toPath().startsWith(exportRoot.toPath())) {
+            throw EngineException("The AS3 source directory escaped the export folder")
+        }
         var cursor = exportRoot
         for (part in parts) {
             cursor = File(cursor, part)
             if (cursor.isSymbolicLink()) throw EngineException("Symbolic links are not editable as ActionScript source")
         }
         val file = cursor.canonicalFile
-        if (!file.toPath().startsWith(scripts.toPath()) || !file.isFile) throw EngineException("ActionScript file not found")
+        if (!file.toPath().startsWith(scripts.toPath()) || !file.isFile) {
+            throw EngineException("ActionScript file not found")
+        }
         return file
     }
 
     private fun allScriptPaths(project: File): List<String> {
         val scripts = File(project, "export/scripts")
         if (!scripts.isDirectory) throw EngineException("AS3 source directory not found")
-        return scripts.walkTopDown().maxDepth(32).filter { it.isFile && !it.isSymbolicLink() && it.extension.equals("as", true) && it.length() <= MAX_AS_FILE_BYTES }
-            .map { it.relativeTo(File(project, "export")).invariantSeparatorsPath }.toList()
+        return scripts.walkTopDown().maxDepth(MAX_TREE_DEPTH)
+            .filter {
+                it.isFile && !it.isSymbolicLink() && it.extension.equals("as", true) &&
+                    it.length() <= MAX_AS_FILE_BYTES
+            }
+            .map { it.relativeTo(File(project, "export")).invariantSeparatorsPath }
+            .toList()
     }
 
     private fun searchPaths(project: File, paths: List<String>, query: String, caseSensitive: Boolean): SearchResponse {
         val results = mutableListOf<SearchHit>()
         var total = 0
         for (path in paths) {
-            val file = try { safeScriptFile(project, path) } catch (_: Exception) { continue }
+            val file = try {
+                safeScriptFile(project, path)
+            } catch (_: Exception) {
+                continue
+            }
             if (file.length() > MAX_AS_FILE_BYTES) continue
             val text = file.readText(Charsets.UTF_8)
             val count = As3TextOps.countMatches(text, query, caseSensitive)
@@ -652,33 +1175,65 @@ class LocalFfdecEngine(private val context: Context) {
     }
 
     private fun treeNode(path: File, exportRoot: File, depth: Int = 0): TreeNode {
-        if (depth > 32) throw EngineException("AS3 folder nesting is too deep")
+        if (depth > MAX_TREE_DEPTH) throw EngineException("AS3 folder nesting is too deep")
         val relative = path.relativeTo(exportRoot).invariantSeparatorsPath
         if (!path.isDirectory) return TreeNode(path.name, relative, false, path.length())
-        val children = path.listFiles().orEmpty().filter { !it.isSymbolicLink() && (it.isDirectory || it.extension.equals("as", true)) }
+        val children = path.listFiles().orEmpty()
+            .filter { !it.isSymbolicLink() && (it.isDirectory || it.extension.equals("as", true)) }
             .sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() }))
             .map { treeNode(it, exportRoot, depth + 1) }
         return TreeNode(path.name, relative, true, 0, children)
     }
 
-    private fun countAsFiles(dir: File): Int = dir.walkTopDown().count { it.isFile && !it.isSymbolicLink() && it.extension.equals("as", true) }
+    private fun countAsFiles(dir: File): Int = if (dir.isDirectory) {
+        dir.walkTopDown().maxDepth(MAX_TREE_DEPTH)
+            .count { it.isFile && !it.isSymbolicLink() && it.extension.equals("as", true) }
+    } else 0
 
     private fun validateSwf(file: File) {
         FileInputStream(file).use { input ->
             val header = ByteArray(3)
             if (input.read(header) != 3) throw EngineException("Truncated SWF file")
-            val valid = listOf("FWS", "CWS", "ZWS").any { signature -> header.contentEquals(signature.toByteArray(Charsets.US_ASCII)) }
+            val valid = listOf("FWS", "CWS", "ZWS").any { signature ->
+                header.contentEquals(signature.toByteArray(Charsets.US_ASCII))
+            }
             if (!valid) throw EngineException("The selected file is not a valid FWS/CWS/ZWS SWF")
         }
     }
 
-    private fun guestPath(file: File): String = "/workspace/${file.relativeTo(projectsRoot).invariantSeparatorsPath}"
+    private fun copyAndSync(source: File, target: File) {
+        FileInputStream(source).use { input ->
+            FileOutputStream(target).use { output ->
+                input.copyTo(output, 128 * 1024)
+                output.fd.sync()
+            }
+        }
+    }
+
+    private fun atomicWriteText(target: File, content: String) {
+        val temp = File(target.parentFile, ".${target.name}.${UUID.randomUUID()}.tmp")
+        try {
+            FileOutputStream(temp).use { output ->
+                output.write(content.toByteArray(Charsets.UTF_8))
+                output.fd.sync()
+            }
+            atomicMove(temp, target)
+        } finally {
+            temp.delete()
+        }
+    }
 
     private fun atomicMove(source: File, target: File) {
         try {
-            java.nio.file.Files.move(source.toPath(), target.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            java.nio.file.Files.move(
+                source.toPath(), target.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
         } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-            java.nio.file.Files.move(source.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            java.nio.file.Files.move(
+                source.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
         }
     }
 
@@ -690,32 +1245,68 @@ class LocalFfdecEngine(private val context: Context) {
         return (if (start > 0) "…" else "") + line.substring(start, end) + (if (end < line.length) "…" else "")
     }
 
-    private fun formatFfdecError(title: String, result: ProcessResult): String = "$title (exit ${result.exitCode}): ${result.output.takeLast(2600)}"
+    private fun sha256(file: File): String = FileInputStream(file).use { input ->
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(128 * 1024)
+        while (true) {
+            val count = input.read(buffer)
+            if (count < 0) break
+            digest.update(buffer, 0, count)
+        }
+        digest.digest().toHex()
+    }
 
-    private fun heapLimitMb(): Int {
-        val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
-        val is32BitProcess = android.os.Process.is64Bit().not()
-        val proposed = activityManager.memoryClass * 2 / 3
-        // A 32-bit ART process and 32-bit guest JVM have a tighter address-space
-        // ceiling; keep FFDec below it instead of inheriting the 64-bit 1.5 GiB cap.
-        return if (is32BitProcess) proposed.coerceIn(96, 512) else proposed.coerceIn(128, 1536)
+    private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHex()
+
+    private fun ByteArray.toHex(): String = joinToString("") { byte -> "%02x".format(byte) }
+
+    private fun isSafeClassSegment(value: String): Boolean =
+        value.isNotBlank() && value != "." && value != ".." && value.none { it == '/' || it == '\\' || it == '\u0000' }
+
+    private fun requireEngineReady() {
+        if (!ready) throw EngineException("Embedded FFDec is not initialized. Open Engine Status and run the verification check.")
     }
 
     companion object {
-        const val MAX_SWF_BYTES = 100L * 1024 * 1024
-        const val MAX_AS_FILE_BYTES = 3L * 1024 * 1024
+        private const val MIB = 1024L * 1024L
+        const val MAX_SWF_BYTES = 100L * MIB
+        const val MAX_AS_FILE_BYTES = 3L * MIB
+        private const val FFDEC_VERSION = "26.6.0"
         private const val MAX_REPLACE_FILES = 5000
         private const val MAX_PREVIEWS_PER_FILE = 6
         private const val MAX_RETAINED_PROJECTS = 3
+        private const val MAX_TREE_DEPTH = 32
+        private const val MAX_LOG_CHARS = 24_000
         private const val MAX_PROJECT_AGE_MILLIS = 14L * 24L * 60L * 60L * 1000L
         private const val ORPHAN_OUTPUT_AGE_MILLIS = 24L * 60L * 60L * 1000L
         private const val DRAFT_DIRECTORY = ".flashforge-drafts"
         private const val LAST_USED_MARKER = ".flashforge-last-used"
-        private const val MAX_LOG_CHARS = 24_000
-        private const val MIB = 1024L * 1024L
-        private const val INSTALL_HEADROOM_BYTES = 160L * MIB
-        private const val TAR_SIZE_TOLERANCE_BYTES = 32L * MIB
+        private const val ORIGIN_SNAPSHOT_FILE = ".flashforge-origin.properties"
+        private const val ORIGIN_MIGRATION_WARNING_FILE = ".flashforge-origin-migration-warning"
+        private const val SWF_CLASS = "com.jpexs.decompiler.flash.SWF"
+        private const val SCRIPT_EXPORTER_CLASS = "com.jpexs.decompiler.flash.exporters.ScriptExporter"
+        private const val SCRIPT_EXPORT_SETTINGS_CLASS = "com.jpexs.decompiler.flash.exporters.settings.ScriptExportSettings"
+        private const val SCRIPT_EXPORT_MODE_CLASS = "com.jpexs.decompiler.flash.exporters.modes.ScriptExportMode"
+        private const val CONVERT_DATA_CLASS = "com.jpexs.decompiler.flash.abc.types.ConvertData"
+        private val WRITER_CLASSES = listOf(
+            "com.jpexs.decompiler.flash.helpers.HighlightedTextWriter",
+            "com.jpexs.decompiler.flash.helpers.StringBuilderTextWriter",
+        )
+        private val IMPORTER_CLASSES = listOf(
+            "com.jpexs.decompiler.flash.importers.AS3ScriptImporter",
+            "com.jpexs.decompiler.flash.importers.as3.AS3ScriptImporter",
+        )
+        private val REPLACER_FACTORY_CLASSES = listOf(
+            "com.jpexs.decompiler.flash.importers.As3ScriptReplacerFactory",
+            "com.jpexs.decompiler.flash.importers.as3.As3ScriptReplacerFactory",
+        )
+        private val REPLACER_IMPLEMENTATION_CLASSES = listOf(
+            "com.jpexs.decompiler.flash.importers.as3.FFDecAs3ScriptReplacer",
+            "com.jpexs.decompiler.flash.importers.as3local.As3LocalScriptReplacer",
+        )
         private val PROJECT_ID = Regex("^[0-9a-fA-F-]{36}$")
+        private val HASH_PATTERN = Regex("^[0-9a-f]{64}$")
+
     }
 
     class EngineException(message: String) : IllegalStateException(message)

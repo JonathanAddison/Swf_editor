@@ -1,4 +1,4 @@
-name: Build FlashForge Offline APKs
+name: Build FlashForge Direct FFDec APK
 
 on:
   push:
@@ -10,163 +10,153 @@ permissions:
   contents: read
 
 concurrency:
-  group: flashforge-offline-${{ github.ref }}
+  group: flashforge-direct-ffdec-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: Build bundled offline runtime (${{ matrix.flavor }})
+    name: Build universal Android APK with embedded FFDec
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - flavor: arm32
-            termux_arch: arm
-            docker_platform: linux/arm/v7
-            android_abi: armeabi-v7a
-            gradle_suffix: Arm32
-          - flavor: arm64
-            termux_arch: aarch64
-            docker_platform: linux/arm64
-            android_abi: arm64-v8a
-            gradle_suffix: Arm64
-          - flavor: x64
-            termux_arch: x86_64
-            docker_platform: linux/amd64
-            android_abi: x86_64
-            gradle_suffix: X64
+    timeout-minutes: 60
+
+    env:
+      FFDEC_VERSION: "26.6.0"
 
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '9.8.1'
+          gradle-version: "9.9.3"
+          cache-provider: basic
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
+        with:
+          packages: "platforms;android-37 build-tools;37.0.0"
 
-      - name: Install Android SDK packages and build helpers
+      - name: Download pinned FFDec distribution
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "platforms;android-37.1" "build-tools;36.0.0"
-          sudo apt-get update
-          sudo apt-get install -y dpkg-dev patchelf file xz-utils
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ffdec-unpacked"
+          url="https://github.com/jindrapetrik/jpexs-decompiler/releases/download/version${FFDEC_VERSION}/ffdec_${FFDEC_VERSION}.zip"
+          curl --fail --location --retry 4 --retry-delay 2 "$url" -o "$RUNNER_TEMP/ffdec.zip"
+          unzip -q "$RUNNER_TEMP/ffdec.zip" -d "$RUNNER_TEMP/ffdec-unpacked"
+          find "$RUNNER_TEMP/ffdec-unpacked" -type f -name '*.jar' -print -quit | grep -q .
+          find "$RUNNER_TEMP/ffdec-unpacked" -type f -name 'ffdec_lib.jar' -print -quit | grep -q .
 
-      - name: Set up QEMU and Docker Buildx
-        uses: docker/setup-qemu-action@v3
+          # Preserve top-level upstream license and notice documents in the installed APK.
+          mkdir -p app/src/main/assets/third_party/ffdec
+          while IFS= read -r -d '' document; do
+            relative="${document#"$RUNNER_TEMP/ffdec-unpacked/"}"
+            destination="app/src/main/assets/third_party/ffdec/$relative"
+            mkdir -p "$(dirname "$destination")"
+            cp "$document" "$destination"
+          done < <(find "$RUNNER_TEMP/ffdec-unpacked" -type f \
+            \( -iname 'LICENSE*' -o -iname 'NOTICE*' -o -iname 'COPYING*' \
+               -o -iname 'COPYRIGHT*' -o -iname 'DISCLAIMER*' -o -iname 'THIRD-PARTY*' \) -print0)
 
-      - uses: docker/setup-buildx-action@v3
-
-      - name: Build architecture-matched Debian + OpenJDK + FFDec rootfs
+      - name: Compile minimal AWT compatibility stubs
         run: |
-          mkdir -p "$RUNNER_TEMP/rootfs-export"
-          docker buildx build \
-            --platform "${{ matrix.docker_platform }}" \
-            --build-arg FFDEC_VERSION=26.6.0 \
-            --file runtime/Dockerfile \
-            --output "type=local,dest=$RUNNER_TEMP/rootfs-export" \
-            runtime
-          test -s "$RUNNER_TEMP/rootfs-export/rootfs.tar.gz"
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/awt-stubs/classes"
+          javac --release 8 -nowarn \
+            -d "$RUNNER_TEMP/awt-stubs/classes" \
+            $(find tools/awt-stubs/src -type f -name '*.java' -print)
+          jar cf "$RUNNER_TEMP/ffdec-unpacked/000-awt-stubs.jar" -C "$RUNNER_TEMP/awt-stubs/classes" .
 
-      - name: Fetch and verify Termux PRoot native runtime
+      - name: Merge FFDec classes and resources
         run: |
-          mkdir -p "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}"
-          python3 scripts/fetch_termux_native.py \
-            --termux-arch "${{ matrix.termux_arch }}" \
-            --jni-dir "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}"
-          echo '--- Native dependency table ---'
-          readelf -h "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}/libproot.so" | grep -E 'Class:|Machine:'
-          readelf -d "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}/libproot.so" | grep NEEDED || true
-          test -s "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}/libproot-loader.so"
-          test -s "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}/libtalloc.so"
-          test -s "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}/libandroid-shmem.so"
-          python3 scripts/check_native_runtime.py \
-            --jni-dir "app/src/${{ matrix.flavor }}/jniLibs/${{ matrix.android_abi }}" \
-            --arch "${{ matrix.termux_arch }}"
+          set -euo pipefail
+          mkdir -p app/libs
+          python3 scripts/merge_ffdec_jars.py \
+            --input-dir "$RUNNER_TEMP/ffdec-unpacked" \
+            --output app/libs/ffdec-all.jar \
+            --version "$FFDEC_VERSION"
+          jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/SWF.class'
+          jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/exporters/ScriptExporter.class'
+          jar tf app/libs/ffdec-all.jar | grep -E '^com/jpexs/decompiler/flash/importers/(as3/)?AS3ScriptImporter.class$'
 
-      - name: Assert the APK does not request network access
+      - name: Dump FFDec importer API for diagnostics
+        if: always()
         run: |
-          if grep -q 'android.permission.INTERNET' app/src/main/AndroidManifest.xml; then
-            echo 'FlashForge is designed to run the FFDec engine locally; INTERNET permission is not allowed.' >&2
-            exit 1
+          mkdir -p api
+          JAR=app/libs/ffdec-all.jar
+          if [ -f "$JAR" ]; then
+            jar tf "$JAR" | grep -E '(^|/)(AS3ScriptImporter|As3ScriptReplacerFactory|FFDecAs3ScriptReplacer|As3LocalScriptReplacer)\.class$' \
+              | sed 's#/#.#g; s#\.class$##' | sort -u > api/importer-classes.txt || true
+            jar tf "$JAR" | grep -Ei '(^|/)[^/]+\.so$' > api/native-jars.txt || true
+            : > api/importer-api.txt
+            while IFS= read -r class_name; do
+              [ -n "$class_name" ] || continue
+              {
+                echo "===== $class_name ====="
+                javap -classpath "$JAR" -p "$class_name" 2>&1 || true
+                echo
+              } >> api/importer-api.txt
+            done < api/importer-classes.txt
           fi
 
-      - name: Test runtime packaging and ELF verification helpers
-        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Test JAR assembly helpers
+        run: python3 -m unittest scripts.test_ffdec_jar_builder -v
 
-      - name: Bundle local runtime assets and checksums
-        run: |
-          asset_dir="app/src/${{ matrix.flavor }}/assets/engine"
-          mkdir -p "$asset_dir"
-          cp "$RUNNER_TEMP/rootfs-export/rootfs.tar.gz" "$asset_dir/rootfs.tar.gz"
-          sha="$(sha256sum "$asset_dir/rootfs.tar.gz" | awk '{print $1}')"
-          rootfs_bytes="$(cat "$RUNNER_TEMP/rootfs-export/rootfs-uncompressed-bytes")"
-          test "$rootfs_bytes" -gt 0
-          cat > "$asset_dir/manifest.json" <<JSON
-          {
-            "runtime_version": "flashforge-1.4.3.6-ffdec-26.6.0-openjdk-21-proot-5.1.107.104-${{ matrix.termux_arch }}",
-            "ffdec_version": "26.6.0",
-            "java_version": "21",
-            "proot_version": "5.1.107.104",
-            "architecture": "${{ matrix.android_abi }}",
-            "rootfs_sha256": "$sha",
-            "rootfs_uncompressed_bytes": $rootfs_bytes
-          }
-          JSON
-          python3 -m json.tool "$asset_dir/manifest.json" >/dev/null
-          du -h "$asset_dir/rootfs.tar.gz"
-
-      - name: Run Android unit tests
-        run: gradle --no-daemon --stacktrace ":app:test${{ matrix.gradle_suffix }}DebugUnitTest"
+      - name: Run FlashForge unit tests
+        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest
 
       - name: Build debug and release APKs
         run: |
-          gradle --no-daemon --stacktrace ":app:assemble${{ matrix.gradle_suffix }}Debug"
-          gradle --no-daemon --stacktrace ":app:assemble${{ matrix.gradle_suffix }}Release"
+          gradle --no-daemon --stacktrace :app:assembleDebug
+          gradle --no-daemon --stacktrace :app:assembleRelease
 
-      - name: Verify APK contains local runtime and preserved ELF metadata
+      - name: Verify the APK is independent of Linux runtime assets
         run: |
-          debug_apk=$(find "app/build/outputs/apk/${{ matrix.flavor }}/debug" -name '*.apk' -print -quit)
+          set -euo pipefail
+          debug_apk=$(find app/build/outputs/apk/debug -name '*.apk' -print -quit)
           test -n "$debug_apk"
-          unzip -l "$debug_apk" | grep -E 'libproot.so|libproot-loader.so|libtalloc.so|libandroid-shmem.so|assets/engine/rootfs.tar.gz|assets/engine/manifest.json'
-          if "$ANDROID_HOME/build-tools/36.0.0/aapt" dump permissions "$debug_apk" | grep -q 'android.permission.INTERNET'; then
-            echo 'Merged APK unexpectedly requests INTERNET permission.' >&2
+          listing="$RUNNER_TEMP/apk-contents.txt"
+          unzip -Z1 "$debug_apk" > "$listing"
+          ! grep -Ei 'assets/engine/rootfs|libproot|libtalloc|libandroid-shmem|libproot-loader' "$listing"
+          if grep -Eq '^lib/[^/]+/[^/]+\.so$' "$listing"; then
+            echo 'The universal APK unexpectedly contains ABI-specific native libraries.' >&2
             exit 1
           fi
-          packaged_native="$RUNNER_TEMP/packaged-native"
-          mkdir -p "$packaged_native"
-          for name in libproot.so libproot-loader.so libtalloc.so libandroid-shmem.so; do
-            unzip -p "$debug_apk" "lib/${{ matrix.android_abi }}/$name" > "$packaged_native/$name"
-            test -s "$packaged_native/$name"
-          done
-          python3 scripts/check_native_runtime.py \
-            --jni-dir "$packaged_native" \
-            --arch "${{ matrix.termux_arch }}"
-          unzip -p "$debug_apk" assets/engine/manifest.json | python3 -m json.tool >/dev/null
+          if "$ANDROID_HOME/build-tools/37.0.0/aapt" dump permissions "$debug_apk" | grep -q 'android.permission.INTERNET'; then
+            echo 'The offline FlashForge APK unexpectedly requests INTERNET permission.' >&2
+            exit 1
+          fi
+          grep -q 'classes.dex' "$listing"
+          echo "Verified direct-FFDec APK: $debug_apk"
+          du -h "$debug_apk"
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: FlashForge-${{ matrix.flavor }}-debug-offline
-          path: app/build/outputs/apk/${{ matrix.flavor }}/debug/*.apk
+          name: FlashForge-debug-direct-ffdec
+          path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload unsigned release APK
         uses: actions/upload-artifact@v4
         with:
-          name: FlashForge-${{ matrix.flavor }}-release-unsigned-offline
-          path: app/build/outputs/apk/${{ matrix.flavor }}/release/*.apk
+          name: FlashForge-release-direct-ffdec-unsigned
+          path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload FFDec importer API diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlashForge-FFDec-importer-api
+          path: api/*.txt
+          if-no-files-found: warn
           retention-days: 14

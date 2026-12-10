@@ -15,28 +15,10 @@ android {
         applicationId = "dev.flashforge.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.4.3.6"
+        versionCode = 13
+        versionName = "1.5.0"
+        multiDexEnabled = true
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-    }
-
-    flavorDimensions += "runtimeAbi"
-    productFlavors {
-        create("arm32") {
-            dimension = "runtimeAbi"
-            ndk { abiFilters += setOf("armeabi-v7a") }
-            versionNameSuffix = "-arm32"
-        }
-        create("arm64") {
-            dimension = "runtimeAbi"
-            ndk { abiFilters += setOf("arm64-v8a") }
-            versionNameSuffix = "-arm64"
-        }
-        create("x64") {
-            dimension = "runtimeAbi"
-            ndk { abiFilters += setOf("x86_64") }
-            versionNameSuffix = "-x64"
-        }
     }
 
     buildTypes {
@@ -51,17 +33,6 @@ android {
                 "proguard-rules.pro",
             )
         }
-    }
-
-    packaging {
-        jniLibs {
-            useLegacyPackaging = true
-            keepDebugSymbols += setOf("**/libproot.so", "**/libproot-loader.so", "**/libtalloc.so", "**/libandroid-shmem.so")
-        }
-    }
-
-    androidResources {
-        noCompress += listOf("gz")
     }
 
     compileOptions {
@@ -79,7 +50,9 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
-    implementation("org.apache.commons:commons-compress:1.28.0")
+
+    // GitHub Actions creates one pinned, merged FFDec JAR before Gradle runs.
+    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.jar"))))
 
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")

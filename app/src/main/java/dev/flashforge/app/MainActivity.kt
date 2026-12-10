@@ -115,14 +115,14 @@ private fun FlashForgeApp() {
         context.getSharedPreferences("flashforge_workspace", android.content.Context.MODE_PRIVATE)
     }
 
-    var runtimeReady by remember { mutableStateOf(false) }
+    var engineReady by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var projectId by remember { mutableStateOf("") }
     var projectName by remember { mutableStateOf("") }
     var rootNode by remember { mutableStateOf<TreeNode?>(null) }
     var activeTabName by rememberSaveable { mutableStateOf(WorkspaceTab.TREE.name) }
     var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("Preparing the bundled FFDec runtime…") }
+    var status by remember { mutableStateOf("Preparing embedded FFDec classes…") }
     var error by remember { mutableStateOf("") }
     var selectedPath by rememberSaveable { mutableStateOf("") }
     var editorText by remember { mutableStateOf("") }
@@ -218,14 +218,14 @@ private fun FlashForgeApp() {
 
     LaunchedEffect(Unit) {
         busy = true
-        status = "Installing and verifying the bundled offline FFDec runtime…"
+        status = "Verifying embedded FFDec Java classes…"
         try {
             status = withContext(Dispatchers.IO) { localEngine.ensureReady() }
-            runtimeReady = true
+            engineReady = true
             restoreSavedProject()
         } catch (t: Throwable) {
             reportFailure(t)
-            runtimeReady = false
+            engineReady = false
             projectId = ""
             projectName = ""
             rootNode = null
@@ -246,8 +246,8 @@ private fun FlashForgeApp() {
     }
 
     val openSwf = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null && !runtimeReady) {
-            error = "The local FFDec runtime is still initializing or failed its startup check. Open Runtime Status first."
+        if (uri != null && !engineReady) {
+            error = "The embedded FFDec engine is still initializing or failed its verification. Open Engine Status first."
         } else if (uri != null && busy) {
             error = "Wait for the current operation to finish before opening another SWF."
         } else if (uri != null && dirty) {
@@ -256,10 +256,10 @@ private fun FlashForgeApp() {
             scope.launch {
                 busy = true
                 error = ""
-                status = "Opening SWF with the bundled local FFDec engine…"
+                status = "Opening SWF with the embedded FFDec engine…"
                 try {
                     val name = displayName(context, uri)
-                    check(runtimeReady) { "The bundled local FFDec runtime is not ready yet" }
+                    check(engineReady) { "The embedded FFDec engine is not ready yet" }
                     val result = withContext(Dispatchers.IO) { localEngine.openProject(uri, name) }
                     projectId = result.id
                     projectName = result.name
@@ -564,21 +564,21 @@ private fun FlashForgeApp() {
                         Text("FLASHFORGE", fontWeight = FontWeight.Black, letterSpacing = 2.sp, fontSize = 18.sp)
                         Text("AS3 WORKBENCH  /  EMBEDDED OFFLINE ENGINE", color = Muted, fontSize = 9.sp, letterSpacing = 1.0.sp)
                     }
-                    Surface(shape = CircleShape, color = if (runtimeReady) Color(0xFF173D3A) else Panel2) {
+                    Surface(shape = CircleShape, color = if (engineReady) Color(0xFF173D3A) else Panel2) {
                         Row(Modifier.padding(horizontal = 10.dp, vertical = 7.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(7.dp).clip(CircleShape).background(if (runtimeReady) Mint else Muted))
+                            Box(Modifier.size(7.dp).clip(CircleShape).background(if (engineReady) Mint else Muted))
                             Spacer(Modifier.width(6.dp))
-                            Text(if (runtimeReady) "LOCAL READY" else "INITIALIZING", fontSize = 9.sp, color = Muted, fontWeight = FontWeight.Bold)
+                            Text(if (engineReady) "LOCAL READY" else "INITIALIZING", fontSize = 9.sp, color = Muted, fontWeight = FontWeight.Bold)
                         }
                     }
-                    IconButton(onClick = { showSettings = true }) { Icon(Icons.Filled.Settings, "Local runtime status", tint = Muted) }
+                    IconButton(onClick = { showSettings = true }) { Icon(Icons.Filled.Settings, "Embedded FFDec engine status", tint = Muted) }
                 }
 
                 ProjectBanner(
                     projectName = projectName,
                     status = status,
                     hasProject = projectId.isNotBlank(),
-                    onOpen = { if (runtimeReady) openSwf.launch(arrayOf("*/*")) else showSettings = true },
+                    onOpen = { if (engineReady) openSwf.launch(arrayOf("*/*")) else showSettings = true },
                     busy = busy,
                 )
 
@@ -593,7 +593,7 @@ private fun FlashForgeApp() {
 
                 if (projectId.isBlank()) {
                     WelcomePanel(
-                        onOpen = { if (runtimeReady) openSwf.launch(arrayOf("*/*")) else showSettings = true },
+                        onOpen = { if (engineReady) openSwf.launch(arrayOf("*/*")) else showSettings = true },
                         onSettings = { showSettings = true },
                     )
                 } else {
@@ -653,14 +653,14 @@ private fun FlashForgeApp() {
             AlertDialog(
                 onDismissRequest = { showSettings = false },
                 containerColor = Panel,
-                title = { Text("Embedded FFDec Runtime", fontWeight = FontWeight.Bold) },
+                title = { Text("Embedded FFDec Engine", fontWeight = FontWeight.Bold) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text("All SWF parsing, AS3 export, editing and rebuild operations run locally inside this app. No VPS, browser login, root access or separate Termux installation is required.", color = Muted, fontSize = 12.sp)
-                        Text("Runtime stack", color = Cyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                        Text("• Termux PRoot 5.1.107.104\n• Debian Trixie Linux userland\n• Debian OpenJDK 21 JRE (ARM32/ARM64/x64)\n• JPEXS FFDec 26.6.0 CLI\n• Local app-private project storage", color = Color(0xFFD2DEEF), fontSize = 11.sp, lineHeight = 17.sp)
-                        Text(if (runtimeReady) "Runtime check: successful" else "Runtime check: not ready", color = if (runtimeReady) Mint else Color(0xFFFFC07A), fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                        Text("The Linux userland is a compatibility layer running with this app's Android UID; it is not a security sandbox. First launch unpacks the bundled runtime and needs additional free storage.", color = Muted, fontSize = 10.sp)
+                        Text("Engine stack", color = Cyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text("• JPEXS FFDec 26.6.0 Java libraries\n• Direct execution on Android ART\n• One architecture-independent APK\n• App-private SWF and AS3 project storage", color = Color(0xFFD2DEEF), fontSize = 11.sp, lineHeight = 17.sp)
+                        Text(if (engineReady) "Engine check: successful" else "Engine check: not ready", color = if (engineReady) Mint else Color(0xFFFFC07A), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Text("FFDec runs as Java code inside this Android app. No Debian rootfs, PRoot, separate JVM, or first-launch runtime extraction is used.", color = Muted, fontSize = 10.sp)
                     }
                 },
                 confirmButton = {
@@ -670,13 +670,13 @@ private fun FlashForgeApp() {
                             busy = true
                             try {
                                 status = withContext(Dispatchers.IO) { localEngine.ensureReady() }
-                                runtimeReady = true
+                                engineReady = true
                                 restoreSavedProject()
                                 error = ""
-                            } catch (t: Throwable) { reportFailure(t); runtimeReady = false }
+                            } catch (t: Throwable) { reportFailure(t); engineReady = false }
                             finally { busy = false }
                         }
-                    }) { Text("Verify local runtime") }
+                    }) { Text("Verify embedded FFDec engine") }
                 },
                 dismissButton = { TextButton(onClick = { showSettings = false }) { Text("Cancel") } },
             )
@@ -734,7 +734,7 @@ private fun WelcomePanel(onOpen: () -> Unit, onSettings: () -> Unit) {
         FeatureCard(Icons.Filled.Search, "Deep code search", "Preview matching lines, filter results and replace across selected results.", Violet)
         FeatureCard(Icons.Filled.Build, "FFDec rebuild", "Re-import edited scripts and export a rebuilt SWF.", Mint)
         OutlinedButton(onClick = onSettings, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
-            Icon(Icons.Filled.Tune, null, modifier = Modifier.size(17.dp)); Spacer(Modifier.width(8.dp)); Text("Local runtime status")
+            Icon(Icons.Filled.Tune, null, modifier = Modifier.size(17.dp)); Spacer(Modifier.width(8.dp)); Text("Embedded FFDec engine status")
         }
     }
 }
@@ -1110,7 +1110,7 @@ private fun BuildPanel(projectName: String, dirty: Boolean, busy: Boolean, onBui
             Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 MetaRow("SOURCE PROJECT", projectName)
                 HorizontalDivider(color = Color(0xFF293752))
-                MetaRow("IMPORT MODE", "FFDec -importScript")
+                MetaRow("IMPORT MODE", "FFDec AS3ScriptImporter")
                 HorizontalDivider(color = Color(0xFF293752))
                 MetaRow("OUTPUT", "flashforge_rebuilt.swf")
                 HorizontalDivider(color = Color(0xFF293752))

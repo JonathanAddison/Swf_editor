@@ -1,17 +1,16 @@
-# فهرست وابستگی‌های شخص ثالث FlashForge 1.4.3
+# وابستگی‌های شخص ثالث FlashForge 1.5.0
 
-این فایل خلاصهٔ منشأ و نسخهٔ dependencyهایی است که Workflow داخل APK بسته‌بندی می‌کند؛ جایگزین متن کامل مجوزهای upstream نیست.
+| جزء | نسخه/منبع | توضیح |
+|---|---|---|
+| JPEXS FFDec application | 26.6.0 | بخش برنامهٔ FFDec در upstream تحت GPL-3.0-or-later است. |
+| JPEXS FFDec library | 26.6.0 | کتابخانهٔ FFDec در upstream تحت LGPL-3.0-or-later است. این Workflow فایل‌های JAR توزیع رسمی را ادغام می‌کند؛ پیش از انتشار APK، دقیقاً مشخص کن کدام اجزا در خروجی نهایی مانده‌اند و الزامات مجوز متناظر را رعایت کن. |
+| AWT compatibility stubs | FlashForge tools | Stubهای محدود `java.awt.Color`، `java.awt.Point` و `java.awt.Dimension`؛ کد منبع آن‌ها در `tools/awt-stubs/src` موجود است. |
+| AndroidX Activity / Compose | مقادیر pin‌شده در Gradle | Apache-2.0؛ metadata و مجوزهای dependencyهای Gradle باید در توزیع حفظ شوند. |
+| JUnit | 4.13.2 | EPL-1.0؛ فقط dependency تست. |
 
-| جزء | نسخه | مجوز/منبع |
-|---|---:|---|
-| JPEXS FFDec CLI | 26.6.0 | مجوز و سورس upstream: https://github.com/jindrapetrik/jpexs-decompiler |
-| Termux PRoot + static loader stub | 5.1.107.104 | GPL-2.0؛ باینری‌ها از بستهٔ رسمی Termux با مسیر و SHA-256 قفل‌شده دریافت می‌شوند؛ سورس: https://github.com/termux/proot |
-| Termux libtalloc | 2.5.0 | مجوز Samba/Talloc؛ سورس: https://github.com/samba-team/samba/tree/master/lib/talloc |
-| Termux libandroid-shmem | 0.7 | BSD-3-Clause؛ سورس: https://github.com/termux/libandroid-shmem |
-| Eclipse Debian OpenJDK JRE | 21 | GPLv2 with Classpath Exception؛ https://adoptium.net/temurin |
-| Apache Commons Compress | 1.28.0 | Apache-2.0؛ https://commons.apache.org/proper/commons-compress/ |
-| AndroidX Compose / Activity | pinned by Gradle declarations | Apache-2.0; see Gradle dependency metadata |
+## ملاحظات توزیع
 
-نسخهٔ PRoot عمداً به نسخهٔ `5.1.107.104` hash-pin شده است؛ این lock ادعای «آخرین نسخه» ندارد و برای ارتقای آن باید checksumهای معتبر هر دو ABI و آزمون اجرای PRoot روی Android ثبت شوند.
-
-برای توزیع binary، متن کامل مجوزها و امکان دریافت سورس نسخه‌های متناظر را طبق شرایط هر پروژه در صفحهٔ انتشار ارائه کن. PRoot و FFDec را به‌صورت فرآیندهای جداگانه اجرا می‌کنیم؛ بااین‌حال بسته‌بندی و توزیع باید از نظر تعهدات GPL/LGPL با متن مجوز upstream تطبیق داده شود.
+- FFDec به‌صورت یک JAR ادغام‌شده در APK کامپایل می‌شود. ادغام فنی JARها، تعهدات مجوزی upstream را حذف یا تغییر نمی‌دهد.
+- Workflow فایل‌های License/Notice بالادستی را در `assets/third_party/ffdec/` و اعلان‌های داخل JARها را در `META-INF/third-party/` حفظ می‌کند. سورس متناظر FFDec از مخزن رسمی upstream در دسترس است: `https://github.com/jindrapetrik/jpexs-decompiler`.
+- اسکریپت ادغام امضاهای JAR و metadataهای غیرضروری را از ورودی نهایی حذف می‌کند؛ این کار امضای ناشر upstream محسوب نمی‌شود. در انتشار عمومی، مجوزها، اعلان‌های کپی‌رایت و سورس متناظر را مطابق شرایط هر وابستگی ارائه کن.
+- Stubهای AWT جایگزین‌های محدود برای سازگاری هستند و نباید به‌عنوان پیاده‌سازی کامل Java AWT معرفی شوند.

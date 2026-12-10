@@ -60,7 +60,7 @@ Workflow واحد `.github/workflows/android.yml` این مراحل را انج�
 6. استخراج امضاهای API مربوط به Importer با `javap` برای بررسی اختلاف نسخه‌ها.
 7. اجرای تست‌های Python و Unit Testهای Android.
 8. ساخت یک APK Debug و یک APK Release.
-9. بررسی نبود rootfs، PRoot، کتابخانه‌های native قدیمی و مجوز INTERNET در APK.
+9. بررسی نبود rootfs و کتابخانه‌های مشخص PRoot و مجوز INTERNET در هر دو APK؛ کتابخانه‌های JNI معتبر اندروید، مانند `libandroidx.graphics.path.so`، مجازند و صرف وجود یک فایل `.so` به معنی ورود PRoot نیست. Artifactهای Debug و Release پیش از این بررسی بارگذاری می‌شوند تا در صورت شکست بررسی هم برای عیب‌یابی قابل دریافت باشند.
 
 Artifactها:
 

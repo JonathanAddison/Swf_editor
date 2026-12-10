@@ -110,8 +110,8 @@ jobs:
             done < api/importer-classes.txt
           fi
 
-      - name: Test JAR assembly helpers
-        run: python3 -m unittest scripts.test_ffdec_jar_builder -v
+      - name: Test Android packaging helpers
+        run: python3 -m unittest scripts.test_ffdec_jar_builder scripts.test_verify_apk -v
 
       - name: Run FlashForge unit tests
         run: gradle --no-daemon --stacktrace :app:testDebugUnitTest
@@ -120,26 +120,6 @@ jobs:
         run: |
           gradle --no-daemon --stacktrace :app:assembleDebug
           gradle --no-daemon --stacktrace :app:assembleRelease
-
-      - name: Verify the APK is independent of Linux runtime assets
-        run: |
-          set -euo pipefail
-          debug_apk=$(find app/build/outputs/apk/debug -name '*.apk' -print -quit)
-          test -n "$debug_apk"
-          listing="$RUNNER_TEMP/apk-contents.txt"
-          unzip -Z1 "$debug_apk" > "$listing"
-          ! grep -Ei 'assets/engine/rootfs|libproot|libtalloc|libandroid-shmem|libproot-loader' "$listing"
-          if grep -Eq '^lib/[^/]+/[^/]+\.so$' "$listing"; then
-            echo 'The universal APK unexpectedly contains ABI-specific native libraries.' >&2
-            exit 1
-          fi
-          if "$ANDROID_HOME/build-tools/37.0.0/aapt" dump permissions "$debug_apk" | grep -q 'android.permission.INTERNET'; then
-            echo 'The offline FlashForge APK unexpectedly requests INTERNET permission.' >&2
-            exit 1
-          fi
-          grep -q 'classes.dex' "$listing"
-          echo "Verified direct-FFDec APK: $debug_apk"
-          du -h "$debug_apk"
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
@@ -156,6 +136,17 @@ jobs:
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Verify debug and release APKs
+        run: |
+          set -euo pipefail
+          aapt="$ANDROID_HOME/build-tools/37.0.0/aapt"
+          debug_apk=$(find app/build/outputs/apk/debug -name '*.apk' -print -quit)
+          release_apk=$(find app/build/outputs/apk/release -name '*.apk' -print -quit)
+          test -n "$debug_apk"
+          test -n "$release_apk"
+          python3 scripts/verify_apk.py "$debug_apk" --aapt "$aapt"
+          python3 scripts/verify_apk.py "$release_apk" --aapt "$aapt"
 
       - name: Upload FFDec importer API diagnostics
         if: always()

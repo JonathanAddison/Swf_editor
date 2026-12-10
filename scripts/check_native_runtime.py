@@ -6,6 +6,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from native_elf_policy import NATIVE_FILES, unresolved_dependencies
+
 EXPECTED_MACHINE = {
     "arm": "ARM",
     "aarch64": "AArch64",
@@ -13,19 +15,6 @@ EXPECTED_MACHINE = {
     "x86_64": "Advanced Micro Devices X86-64",
 }
 EXPECTED_CLASS = {"arm": "ELF32", "i686": "ELF32", "aarch64": "ELF64", "x86_64": "ELF64"}
-NATIVE_FILES = (
-    "libproot.so",
-    "libproot-loader.so",
-    "libtalloc.so",
-    "libandroid-shmem.so",
-)
-ANDROID_SYSTEM_LIBS = {
-    "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so",
-    "libz.so", "libstdc++.so", "libgcc.so", "libunwind.so", "libc++_shared.so",
-}
-BUNDLED_LIBS = {"libtalloc.so", "libandroid-shmem.so"}
-
-
 def output(*args: str) -> str:
     return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT)
 
@@ -81,7 +70,7 @@ def main() -> None:
             needed = validate_dynamic_metadata(name, dynamic)
         except ValueError as exc:
             raise SystemExit(f"Invalid dynamic metadata for {name}: {exc}") from exc
-        unresolved = sorted(set(needed) - ANDROID_SYSTEM_LIBS - BUNDLED_LIBS)
+        unresolved = unresolved_dependencies(needed)
         if unresolved:
             raise SystemExit(f"{name} has unbundled dynamic dependencies: {unresolved}")
         program_headers = output("readelf", "-lW", str(path))

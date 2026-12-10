@@ -93,11 +93,76 @@ class LocalFfdecEngine(private val context: Context) {
             if (result.exitCode != 0) throw EngineException(formatFfdecError("SWF decompilation failed", result))
             val scripts = File(exportDir, "scripts")
             if (!scripts.isDirectory) throw EngineException("FFDec finished but did not produce an export/scripts folder. ${result.output.takeLast(1200)}")
-            ProjectInfo(id, safeName, countAsFiles(scripts), treeNode(scripts, exportDir))
+            val info = ProjectInfo(id, safeName, countAsFiles(scripts), treeNode(scripts, exportDir))
+            touchProject(project)
+            cleanupProjectsLocked(id)
+            info
         } catch (t: Throwable) {
             project.deleteRecursively()
             throw t
         }
+    }
+
+    /** Rebuilds the lightweight project model from app-private files after activity/process recreation. */
+    fun restoreProject(projectId: String, displayName: String): ProjectInfo? = lock.withLock {
+        requireEngineReady()
+        val project = projectDir(projectId)
+        val source = File(project, "source.swf")
+        val scripts = File(project, "export/scripts")
+        if (!project.isDirectory || !source.isFile || source.length() !in 8..MAX_SWF_BYTES || !scripts.isDirectory) {
+            return@withLock null
+        }
+        try { validateSwf(source) } catch (_: Exception) { return@withLock null }
+        val safeName = displayName.substringAfterLast('/').ifBlank { "restored.swf" }
+        touchProject(project)
+        cleanupProjectsLocked(projectId)
+        ProjectInfo(projectId, safeName, countAsFiles(scripts), treeNode(scripts, File(project, "export")))
+    }
+
+    /** Saves an editor draft separately from the exported source; it is not imported into a SWF until Save is pressed. */
+    fun saveDraft(projectId: String, relativePath: String, content: String) = lock.withLock {
+        val project = projectDir(projectId)
+        val source = safeScriptFile(project, relativePath) // Validate the same AS3 path policy as normal reads/writes.
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        if (bytes.size > MAX_AS_FILE_BYTES) throw EngineException("AS3 draft exceeds the 3 MiB editor limit")
+        if (content == source.readText(Charsets.UTF_8)) {
+            runCatching { draftFile(project, relativePath).delete() }
+            touchProject(project)
+            return@withLock
+        }
+        val directory = draftDirectory(project)
+        directory.mkdirs()
+        val target = draftFile(project, relativePath)
+        val temp = File(directory, ".${target.name}.${UUID.randomUUID()}.tmp")
+        try {
+            FileOutputStream(temp).use { output -> output.write(bytes); output.fd.sync() }
+            atomicMove(temp, target)
+            touchProject(project)
+        } finally { temp.delete() }
+    }
+
+    fun readDraft(projectId: String, relativePath: String): String? = lock.withLock {
+        val project = projectDir(projectId)
+        val source = safeScriptFile(project, relativePath)
+        val draft = draftFile(project, relativePath)
+        if (!draft.isFile || draft.isSymbolicLink()) return@withLock null
+        if (draft.length() > MAX_AS_FILE_BYTES) {
+            draft.delete()
+            return@withLock null
+        }
+        val draftText = draft.readText(Charsets.UTF_8)
+        if (draftText == source.readText(Charsets.UTF_8)) {
+            draft.delete()
+            return@withLock null
+        }
+        draftText
+    }
+
+    fun clearDraft(projectId: String, relativePath: String) = lock.withLock {
+        val project = projectDir(projectId)
+        safeScriptFile(project, relativePath)
+        draftFile(project, relativePath).delete()
+        touchProject(project)
     }
 
     fun loadTree(projectId: String): TreeNode {
@@ -113,14 +178,17 @@ class LocalFfdecEngine(private val context: Context) {
         return file.readText(Charsets.UTF_8)
     }
 
-    fun saveFile(projectId: String, relativePath: String, content: String) {
-        val file = safeScriptFile(projectDir(projectId), relativePath)
+    fun saveFile(projectId: String, relativePath: String, content: String) = lock.withLock {
+        val project = projectDir(projectId)
+        val file = safeScriptFile(project, relativePath)
         val bytes = content.toByteArray(Charsets.UTF_8)
         if (bytes.size > MAX_AS_FILE_BYTES) throw EngineException("AS3 source exceeds the 3 MiB editor limit")
         val temp = File(file.parentFile, ".${file.name}.${UUID.randomUUID()}.tmp")
         try {
             FileOutputStream(temp).use { output -> output.write(bytes); output.fd.sync() }
             atomicMove(temp, file)
+            runCatching { draftFile(project, relativePath).delete() }
+            touchProject(project)
         } finally { temp.delete() }
     }
 
@@ -179,6 +247,10 @@ class LocalFfdecEngine(private val context: Context) {
                 throw EngineException("Replace All was rolled back because a file could not be committed: ${commitError.message}")
             }
             transactionCommitted = true
+            // Any saved editor draft for these result files is now stale relative to the
+            // committed Replace All output. Remove it so reopening cannot resurrect old text.
+            paths.distinct().forEach { path -> runCatching { draftFile(project, path).delete() } }
+            touchProject(project)
             ReplaceResult(replacements, staged.size)
         } finally {
             staged.forEach {
@@ -208,6 +280,7 @@ class LocalFfdecEngine(private val context: Context) {
             throw EngineException("FFDec did not produce a valid output file")
         }
         validateSwf(output)
+        touchProject(project)
         output
     }
 
@@ -457,6 +530,66 @@ class LocalFfdecEngine(private val context: Context) {
         if (!rootfs.resolve("opt/ffdec/ffdec.jar").isFile) throw EngineException("Local FFDec is not initialized. Open Engine Status and run the runtime check.")
     }
 
+    private fun draftDirectory(project: File): File {
+        val base = project.canonicalFile
+        val directory = File(project, DRAFT_DIRECTORY)
+        if (directory.isSymbolicLink()) throw EngineException("Unsafe editor draft directory")
+        directory.mkdirs()
+        val canonical = directory.canonicalFile
+        if (!canonical.toPath().startsWith(base.toPath())) throw EngineException("Editor draft directory escaped the project")
+        return canonical
+    }
+
+    private fun draftFile(project: File, relativePath: String): File {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(relativePath.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        return File(draftDirectory(project), "$digest.draft")
+    }
+
+    private fun touchProject(project: File) {
+        runCatching {
+            val marker = File(project, LAST_USED_MARKER)
+            if (marker.isSymbolicLink()) return@runCatching
+            val temp = File(project, ".$LAST_USED_MARKER.${UUID.randomUUID()}.tmp")
+            try {
+                FileOutputStream(temp).use { output ->
+                    output.write(System.currentTimeMillis().toString().toByteArray(Charsets.US_ASCII))
+                    output.fd.sync()
+                }
+                atomicMove(temp, marker)
+            } finally { temp.delete() }
+        }
+    }
+
+    /** Retain the active project and a small recent history; expire stale projects deterministically. */
+    private fun cleanupProjectsLocked(activeProjectId: String) {
+        val now = System.currentTimeMillis()
+        val candidates = projectsRoot.listFiles().orEmpty().filter {
+            it.isDirectory && !it.isSymbolicLink() && PROJECT_ID.matches(it.name)
+        }
+        fun lastUsed(project: File): Long {
+            val marker = File(project, LAST_USED_MARKER)
+            return marker.lastModified().takeIf { marker.isFile && !marker.isSymbolicLink() && it > 0L }
+                ?: project.lastModified()
+        }
+        val ordered = candidates.sortedByDescending(::lastUsed)
+        val keep = ordered.take(MAX_RETAINED_PROJECTS).map { it.name }.toMutableSet().apply { add(activeProjectId) }
+        for (project in candidates) {
+            val age = now - lastUsed(project)
+            if (project.name != activeProjectId && (age > MAX_PROJECT_AGE_MILLIS || project.name !in keep)) {
+                project.deleteRecursively()
+            } else {
+                // A process can die while Android's CreateDocument picker is open.
+                // Retain recent exports briefly, then remove abandoned rebuild outputs.
+                project.listFiles().orEmpty()
+                    .filter { it.isFile && !it.isSymbolicLink() && it.name.startsWith("rebuilt-") &&
+                        it.extension.equals("swf", true) && now - it.lastModified() > ORPHAN_OUTPUT_AGE_MILLIS }
+                    .forEach { it.delete() }
+            }
+        }
+    }
+
     private fun projectDir(id: String): File {
         if (!PROJECT_ID.matches(id)) throw EngineException("Invalid project identifier")
         val base = projectsRoot.canonicalFile
@@ -573,6 +706,11 @@ class LocalFfdecEngine(private val context: Context) {
         const val MAX_AS_FILE_BYTES = 3L * 1024 * 1024
         private const val MAX_REPLACE_FILES = 5000
         private const val MAX_PREVIEWS_PER_FILE = 6
+        private const val MAX_RETAINED_PROJECTS = 3
+        private const val MAX_PROJECT_AGE_MILLIS = 14L * 24L * 60L * 60L * 1000L
+        private const val ORPHAN_OUTPUT_AGE_MILLIS = 24L * 60L * 60L * 1000L
+        private const val DRAFT_DIRECTORY = ".flashforge-drafts"
+        private const val LAST_USED_MARKER = ".flashforge-last-used"
         private const val MAX_LOG_CHARS = 24_000
         private const val MIB = 1024L * 1024L
         private const val INSTALL_HEADROOM_BYTES = 160L * MIB

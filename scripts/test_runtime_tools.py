@@ -6,9 +6,19 @@ from check_native_runtime import (
     validate_dynamic_metadata as validate_native_dynamic_metadata,
     validate_interpreter,
 )
+from native_elf_policy import ANDROID_SYSTEM_LIBS, BUNDLED_LIBS, NATIVE_FILES, unresolved_dependencies
 
 
 class TermuxLockTests(unittest.TestCase):
+    def test_native_dependency_allowlist_is_shared_and_fail_closed(self):
+        self.assertEqual(frozenset({"libtalloc.so", "libandroid-shmem.so"}), BUNDLED_LIBS)
+        self.assertEqual(4, len(NATIVE_FILES))
+        self.assertNotIn("libc++_shared.so", ANDROID_SYSTEM_LIBS)
+        self.assertFalse(ANDROID_SYSTEM_LIBS.intersection(BUNDLED_LIBS))
+        self.assertEqual([], unresolved_dependencies(["libc.so", "libtalloc.so"]))
+        self.assertEqual(["libc++_shared.so"], unresolved_dependencies(["libc++_shared.so"]))
+        self.assertEqual(["libmissing.so"], unresolved_dependencies(["libmissing.so"]))
+
     def test_package_index_sha_is_bound_to_package_version_arch_and_filename(self):
         digest = "a" * 64
         record = (

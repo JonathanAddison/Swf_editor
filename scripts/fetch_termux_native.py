@@ -12,6 +12,8 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
+from native_elf_policy import unresolved_dependencies
+
 BASE = "https://packages-cf.termux.dev/apt/termux-main"
 PINNED = {
     # Package versions and immutable pool filenames are pinned here. SHA-256 is
@@ -37,7 +39,7 @@ PINNED = {
 
 
 def fetch(url: str, destination: Path) -> None:
-    request = urllib.request.Request(url, headers={"User-Agent": "FlashForge-runtime-builder/1.4.3"})
+    request = urllib.request.Request(url, headers={"User-Agent": "FlashForge-runtime-builder/1.4.3.4"})
     with urllib.request.urlopen(request, timeout=90) as response, destination.open("wb") as out:
         shutil.copyfileobj(response, out, length=1024 * 1024)
 
@@ -51,7 +53,7 @@ def package_index_sha256(termux_arch: str, package: str, version: str, filename:
     this does not replace a separate OpenPGP verification of the repository Release file.
     """
     index_url = f"{BASE}/dists/stable/main/binary-{termux_arch}/Packages.gz"
-    request = urllib.request.Request(index_url, headers={"User-Agent": "FlashForge-runtime-builder/1.4.3"})
+    request = urllib.request.Request(index_url, headers={"User-Agent": "FlashForge-runtime-builder/1.4.3.4"})
     with urllib.request.urlopen(request, timeout=90) as response:
         raw = gzip.decompress(response.read()).decode("utf-8", "replace")
     return parse_packages_sha256(raw, termux_arch, package, version, filename)
@@ -139,11 +141,6 @@ def main() -> None:
         # Audit every ELF object, not only the PRoot launcher. A missing direct
         # dependency in the loader or one of its support libraries would otherwise
         # survive APK packaging and fail only when the app tries to start the runtime.
-        bundled = {"libproot.so", "libproot-loader.so", "libtalloc.so", "libandroid-shmem.so"}
-        android_system = {
-            "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so",
-            "libz.so", "libstdc++.so", "libgcc.so", "libunwind.so",
-        }
         for native_file in sorted(args.jni_dir.glob("*.so")):
             dynamic = subprocess.check_output(["readelf", "-d", str(native_file)], text=True, stderr=subprocess.STDOUT)
             if native_file.name == "libproot-loader.so":
@@ -178,7 +175,7 @@ def main() -> None:
                 needed = re.findall(r"Shared library: \[(.*?)\]", dynamic)
             if any(name.startswith("libtalloc.so.") for name in needed):
                 raise RuntimeError(f"Unresolved libtalloc SONAME in {native_file.name}: {needed}")
-            unresolved = sorted(set(needed) - android_system - bundled)
+            unresolved = unresolved_dependencies(needed)
             if unresolved:
                 raise RuntimeError(f"{native_file.name} has unbundled dynamic dependencies: {unresolved}")
             print(f"ELF dependencies OK: {native_file.name}: {', '.join(needed) if needed else '(none)'}")

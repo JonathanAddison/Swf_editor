@@ -66,6 +66,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -83,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 private val Ink = Color(0xFF080D1B)
@@ -108,37 +110,109 @@ private fun FlashForgeApp() {
     val context = LocalContext.current
     val localEngine = remember(context) { LocalFfdecEngine(context) }
     val scope = rememberCoroutineScope()
+    val preferences = remember(context) {
+        context.getSharedPreferences("flashforge_workspace", android.content.Context.MODE_PRIVATE)
+    }
 
     var runtimeReady by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var projectId by remember { mutableStateOf("") }
     var projectName by remember { mutableStateOf("") }
     var rootNode by remember { mutableStateOf<TreeNode?>(null) }
-    var activeTab by remember { mutableStateOf(WorkspaceTab.TREE) }
+    var activeTabName by rememberSaveable { mutableStateOf(WorkspaceTab.TREE.name) }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Preparing the bundled FFDec runtime…") }
     var error by remember { mutableStateOf("") }
-    var selectedPath by remember { mutableStateOf("") }
+    var selectedPath by rememberSaveable { mutableStateOf("") }
     var editorText by remember { mutableStateOf("") }
     var savedEditorText by remember { mutableStateOf("") }
-    var editorFindQuery by remember { mutableStateOf("") }
+    var editorFindQuery by rememberSaveable { mutableStateOf("") }
     var dirty by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
-    var resultFilter by remember { mutableStateOf("") }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var resultFilter by rememberSaveable { mutableStateOf("") }
     var appliedResultFilter by remember { mutableStateOf("") }
-    var replacement by remember { mutableStateOf("") }
-    var caseSensitive by remember { mutableStateOf(false) }
+    var replacement by rememberSaveable { mutableStateOf("") }
+    var caseSensitive by rememberSaveable { mutableStateOf(false) }
     var searchResults by remember { mutableStateOf(emptyList<SearchHit>()) }
     var executedSearchQuery by remember { mutableStateOf("") }
     var executedSearchCaseSensitive by remember { mutableStateOf(false) }
     var visibleSearchResults by remember { mutableStateOf(emptyList<SearchHit>()) }
     var searchFilesCount by remember { mutableStateOf(0) }
     var searchMatchesCount by remember { mutableStateOf(0) }
-    var pendingSwfFile by remember { mutableStateOf<File?>(null) }
+    var pendingSwfPath by rememberSaveable { mutableStateOf("") }
 
     fun reportFailure(t: Throwable) {
         error = t.message ?: "Unknown error"
         status = "Action failed"
+    }
+
+    fun managedBuildOutput(path: String): File? = runCatching {
+        if (path.isBlank()) return@runCatching null
+        val candidate = File(path)
+        val projectsRoot = File(context.filesDir, "flashforge/projects").canonicalFile
+        val canonical = candidate.canonicalFile
+        if (candidate.isFile && candidate.name.startsWith("rebuilt-") &&
+            candidate.extension.equals("swf", true) && canonical.toPath().startsWith(projectsRoot.toPath())) {
+            candidate
+        } else null
+    }.getOrNull()
+
+    suspend fun restoreSavedProject() {
+        try {
+            val savedId = preferences.getString("active_project_id", "") ?: ""
+            val savedName = preferences.getString("active_project_name", "") ?: ""
+            if (savedId.isBlank()) {
+                projectId = ""
+                projectName = ""
+                rootNode = null
+                selectedPath = ""
+                activeTabName = WorkspaceTab.TREE.name
+                return
+            }
+            val restored = if (Regex("^[0-9a-fA-F-]{36}$").matches(savedId)) {
+                withContext(Dispatchers.IO) { localEngine.restoreProject(savedId, savedName) }
+            } else null
+            if (restored == null) {
+                preferences.edit().remove("active_project_id").remove("active_project_name").apply()
+                projectId = ""
+                projectName = ""
+                rootNode = null
+                selectedPath = ""
+                editorText = ""
+                savedEditorText = ""
+                dirty = false
+                activeTabName = WorkspaceTab.TREE.name
+                return
+            }
+            projectId = restored.id
+            projectName = restored.name
+            rootNode = restored.tree
+            if (selectedPath.isNotBlank()) {
+                try {
+                    val sourceText = withContext(Dispatchers.IO) { localEngine.readFile(restored.id, selectedPath) }
+                    val draftText = withContext(Dispatchers.IO) { localEngine.readDraft(restored.id, selectedPath) }
+                    editorText = draftText ?: sourceText
+                    savedEditorText = sourceText
+                    dirty = editorText != savedEditorText
+                    if (dirty) activeTabName = WorkspaceTab.EDITOR.name
+                } catch (_: Throwable) {
+                    selectedPath = ""
+                    editorText = ""
+                    savedEditorText = ""
+                    dirty = false
+                    activeTabName = WorkspaceTab.TREE.name
+                }
+            } else if (activeTabName == WorkspaceTab.EDITOR.name) {
+                activeTabName = WorkspaceTab.TREE.name
+            }
+            if (activeTabName == WorkspaceTab.SEARCH.name) activeTabName = WorkspaceTab.TREE.name
+            status = "Restored ${restored.scriptFiles} ActionScript files · ${restored.name}"
+        } catch (restoreError: Throwable) {
+            reportFailure(restoreError)
+            projectId = ""
+            projectName = ""
+            rootNode = null
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -147,10 +221,26 @@ private fun FlashForgeApp() {
         try {
             status = withContext(Dispatchers.IO) { localEngine.ensureReady() }
             runtimeReady = true
+            restoreSavedProject()
         } catch (t: Throwable) {
             reportFailure(t)
+            runtimeReady = false
+            projectId = ""
+            projectName = ""
+            rootNode = null
         } finally {
             busy = false
+        }
+    }
+
+    LaunchedEffect(projectId, selectedPath, editorText, dirty) {
+        if (dirty && projectId.isNotBlank() && selectedPath.isNotBlank()) {
+            delay(650)
+            runCatching {
+                withContext(Dispatchers.IO) { localEngine.saveDraft(projectId, selectedPath, editorText) }
+            }.onFailure { draftError ->
+                error = "Could not preserve the editor draft: ${draftError.message ?: "storage error"}"
+            }
         }
     }
 
@@ -172,6 +262,10 @@ private fun FlashForgeApp() {
                     val result = withContext(Dispatchers.IO) { localEngine.openProject(uri, name) }
                     projectId = result.id
                     projectName = result.name
+                    preferences.edit()
+                        .putString("active_project_id", result.id)
+                        .putString("active_project_name", result.name)
+                        .apply()
                     rootNode = result.tree
                     selectedPath = ""
                     editorText = ""
@@ -187,7 +281,7 @@ private fun FlashForgeApp() {
                     resultFilter = ""
                     appliedResultFilter = ""
                     editorFindQuery = ""
-                    activeTab = WorkspaceTab.TREE
+                    activeTabName = WorkspaceTab.TREE.name
                     status = "${result.scriptFiles} ActionScript files indexed · on-device"
                 } catch (t: Throwable) { reportFailure(t) }
                 finally { busy = false }
@@ -196,11 +290,14 @@ private fun FlashForgeApp() {
     }
 
     val saveSwf = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-shockwave-flash")) { uri: Uri? ->
-        val builtFile = pendingSwfFile
+        val builtFile = managedBuildOutput(pendingSwfPath)
         if (uri != null && builtFile != null) {
             scope.launch {
                 try {
                     withContext(Dispatchers.IO) {
+                        check(managedBuildOutput(builtFile.absolutePath) != null) {
+                            "The temporary SWF output path is invalid"
+                        }
                         val output = context.contentResolver.openOutputStream(uri)
                             ?: throw IllegalStateException("Android could not create the output document")
                         output.buffered().use { stream ->
@@ -213,12 +310,13 @@ private fun FlashForgeApp() {
                 } catch (t: Throwable) { reportFailure(t) }
                 finally {
                     builtFile.delete()
-                    pendingSwfFile = null
+                    pendingSwfPath = ""
                 }
             }
         } else {
             builtFile?.delete()
-            pendingSwfFile = null
+            pendingSwfPath = ""
+            if (uri != null) error = "The temporary SWF output could not be verified; rebuild the project and try again."
         }
     }
 
@@ -232,11 +330,12 @@ private fun FlashForgeApp() {
             busy = true
             try {
                 val loadedText = withContext(Dispatchers.IO) { localEngine.readFile(projectId, path) }
-                editorText = loadedText
+                val draftText = withContext(Dispatchers.IO) { localEngine.readDraft(projectId, path) }
+                editorText = draftText ?: loadedText
                 savedEditorText = loadedText
                 selectedPath = path
-                dirty = false
-                activeTab = WorkspaceTab.EDITOR
+                dirty = editorText != savedEditorText
+                activeTabName = WorkspaceTab.EDITOR.name
             } catch (t: Throwable) { reportFailure(t) }
             finally { busy = false }
         }
@@ -246,15 +345,16 @@ private fun FlashForgeApp() {
         if (busy || projectId.isBlank() || selectedPath.isBlank() || !dirty) return
         // Capture an immutable snapshot. If the user edits again while the request is in
         // flight, do not mark those newer edits as saved when this older snapshot returns.
+        val projectSnapshot = projectId
         val pathSnapshot = selectedPath
         val contentSnapshot = editorText
         scope.launch {
             busy = true
             try {
                 withContext(Dispatchers.IO) {
-                    localEngine.saveFile(projectId, pathSnapshot, contentSnapshot)
+                    localEngine.saveFile(projectSnapshot, pathSnapshot, contentSnapshot)
                 }
-                if (selectedPath == pathSnapshot) {
+                if (projectId == projectSnapshot && selectedPath == pathSnapshot) {
                     savedEditorText = contentSnapshot
                     dirty = editorText != savedEditorText
                 }
@@ -384,7 +484,8 @@ private fun FlashForgeApp() {
             busy = true
             status = "Rebuilding SWF with local FFDec…"
             try {
-                pendingSwfFile?.delete()
+                managedBuildOutput(pendingSwfPath)?.delete()
+                pendingSwfPath = ""
                 val outputFile = withContext(Dispatchers.IO) { localEngine.buildSwf(projectId) }
                 try {
                     val byteCount = outputFile.length()
@@ -399,7 +500,7 @@ private fun FlashForgeApp() {
                         !signature.contentEquals(byteArrayOf('C'.code.toByte(), 'W'.code.toByte(), 'S'.code.toByte())) &&
                         !signature.contentEquals(byteArrayOf('Z'.code.toByte(), 'W'.code.toByte(), 'S'.code.toByte()))
                     ) throw IllegalStateException("The engine returned an invalid SWF file")
-                    pendingSwfFile = outputFile
+                    pendingSwfPath = outputFile.absolutePath
                     status = "Build complete · ${byteCount / 1024} KB ready to export"
                     saveSwf.launch("${projectName.substringBeforeLast('.', projectName)}_rebuilt.swf")
                 } catch (t: Throwable) {
@@ -435,8 +536,8 @@ private fun FlashForgeApp() {
                             WorkspaceTab.BUILD -> Icons.Filled.Build
                         }
                         NavigationBarItem(
-                            selected = activeTab == tab,
-                            onClick = { activeTab = tab },
+                            selected = activeTabName == tab.name,
+                            onClick = { activeTabName = tab.name },
                             icon = { Icon(icon, contentDescription = tab.label) },
                             label = { Text(tab.label) },
                         )
@@ -495,7 +596,7 @@ private fun FlashForgeApp() {
                         onSettings = { showSettings = true },
                     )
                 } else {
-                    when (activeTab) {
+                    when (WorkspaceTab.entries.firstOrNull { it.name == activeTabName } ?: WorkspaceTab.TREE) {
                         WorkspaceTab.TREE -> TreePanel(rootNode, selectedPath, ::openSource)
                         WorkspaceTab.SEARCH -> SearchPanel(
                             query = searchQuery,
@@ -529,7 +630,7 @@ private fun FlashForgeApp() {
                             dirty = dirty,
                             busy = busy,
                             onBuild = ::buildProject,
-                            onTree = { activeTab = WorkspaceTab.TREE },
+                            onTree = { activeTabName = WorkspaceTab.TREE.name },
                         )
                     }
                 }
@@ -569,6 +670,7 @@ private fun FlashForgeApp() {
                             try {
                                 status = withContext(Dispatchers.IO) { localEngine.ensureReady() }
                                 runtimeReady = true
+                                restoreSavedProject()
                                 error = ""
                             } catch (t: Throwable) { reportFailure(t); runtimeReady = false }
                             finally { busy = false }

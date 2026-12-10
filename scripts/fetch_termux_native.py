@@ -39,7 +39,7 @@ PINNED = {
 
 
 def fetch(url: str, destination: Path) -> None:
-    request = urllib.request.Request(url, headers={"User-Agent": "FlashForge-runtime-builder/1.4.3.4"})
+    request = urllib.request.Request(url, headers={"User-Agent": "FlashForge-runtime-builder/1.4.3.5"})
     with urllib.request.urlopen(request, timeout=90) as response, destination.open("wb") as out:
         shutil.copyfileobj(response, out, length=1024 * 1024)
 
@@ -53,7 +53,7 @@ def package_index_sha256(termux_arch: str, package: str, version: str, filename:
     this does not replace a separate OpenPGP verification of the repository Release file.
     """
     index_url = f"{BASE}/dists/stable/main/binary-{termux_arch}/Packages.gz"
-    request = urllib.request.Request(index_url, headers={"User-Agent": "FlashForge-runtime-builder/1.4.3.4"})
+    request = urllib.request.Request(index_url, headers={"User-Agent": "FlashForge-runtime-builder/1.4.3.5"})
     with urllib.request.urlopen(request, timeout=90) as response:
         raw = gzip.decompress(response.read()).decode("utf-8", "replace")
     return parse_packages_sha256(raw, termux_arch, package, version, filename)

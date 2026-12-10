@@ -1,4 +1,4 @@
-# گزارش‌گیری تشخیصی FlashForge 1.5.1
+# گزارش‌گیری تشخیصی FlashForge 1.5.2
 
 ## مسیر ذخیره
 
@@ -26,3 +26,11 @@
 - `RECOVERY` نشان می‌دهد پردازش قبلی هنگام عملیات SWF پایان عادی نداشته است. این نشانگر به‌تنهایی اثبات Crash نیست؛ Force Stop یا خاتمه از طرف سیستم نیز همین اثر را دارد.
 
 گزارش‌ها شامل بایت‌های SWF یا متن اسکریپت‌ها نیستند. فایل گزارش را می‌توان از Downloads/FlashForge برای تحلیل ارسال کرد.
+
+
+## رویدادهای حافظه در نسخهٔ 1.5.2
+
+- `SWF_EXPORT_PLAN`: تعداد کلاس‌ها، اندازهٔ دسته و سقف Heap.
+- `SWF_EXPORT_BATCH_BEGIN` و `SWF_EXPORT_BATCH_MODEL_READY`: محدودهٔ Batch، زمان Parse و مصرف Heap.
+- `SWF_EXPORT_BATCH_COMPLETE`: تعداد خروجی موفق، fallback و کلاس ناموفق.
+- `SWF_EXPORT_BATCH_OOM`: Batch شکست‌خورده و اقدام split یا skip برای کلاس منفرد.

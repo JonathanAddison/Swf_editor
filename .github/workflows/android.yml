@@ -115,7 +115,7 @@ jobs:
           test "$rootfs_bytes" -gt 0
           cat > "$asset_dir/manifest.json" <<JSON
           {
-            "runtime_version": "flashforge-1.4.3.5-ffdec-26.6.0-openjdk-21-proot-5.1.107.104-${{ matrix.termux_arch }}",
+            "runtime_version": "flashforge-1.4.3.6-ffdec-26.6.0-openjdk-21-proot-5.1.107.104-${{ matrix.termux_arch }}",
             "ffdec_version": "26.6.0",
             "java_version": "21",
             "proot_version": "5.1.107.104",

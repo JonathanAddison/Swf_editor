@@ -33,7 +33,7 @@ RUN mkdir -p /artifact \
     && du -sbx --exclude=/proc --exclude=/sys --exclude=/dev --exclude=/run --exclude=/tmp --exclude=/artifact --exclude=/var/cache/apt/archives / | awk '{print $1}' > /tmp/rootfs-uncompressed-bytes \
     && tar --numeric-owner --one-file-system \
        --exclude='./proc/*' --exclude='./sys/*' --exclude='./dev/*' \
-       --exclude='./run/*' --exclude='./tmp/*' \
+       --exclude='./run/*' --exclude='./tmp' --exclude='./artifact' \
        --exclude='./etc/hosts' --exclude='./etc/hostname' --exclude='./etc/resolv.conf' \
        --exclude='./var/cache/apt/archives/*' \
        -czf /tmp/rootfs.tar.gz -C / . \

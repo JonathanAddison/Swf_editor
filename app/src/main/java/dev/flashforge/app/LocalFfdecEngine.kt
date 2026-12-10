@@ -85,62 +85,105 @@ class LocalFfdecEngine(private val context: Context) {
         }
     }
 
-    fun openProject(uri: Uri, displayName: String): ProjectInfo = lock.withLock {
-        requireEngineReady()
+    fun openProject(
+        uri: Uri,
+        displayName: String,
+        onProgress: (String) -> Unit = {},
+    ): ProjectInfo = lock.withLock {
+        val operationStarted = System.nanoTime()
         val safeName = displayName.substringAfterLast('/').ifBlank { "input.swf" }
-        if (!safeName.endsWith(".swf", ignoreCase = true)) throw EngineException("Select an SWF file")
+        fun stage(name: String) {
+            onProgress(name)
+            DiagnosticLogger.info("SWF_OPEN_STAGE", name)
+        }
+        fun elapsedMs(): Long = (System.nanoTime() - operationStarted) / 1_000_000L
 
-        val id = UUID.randomUUID().toString()
-        val project = projectDir(id)
-        val exportDir = File(project, "export")
-        project.mkdirs()
-        exportDir.mkdirs()
-        val source = File(project, "source.swf")
-
+        var failureLogged = false
         try {
-            val input = context.contentResolver.openInputStream(uri)
-                ?: throw EngineException("Android could not read the selected document")
-            input.use { stream ->
-                FileOutputStream(source).use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val count = stream.read(buffer)
-                        if (count < 0) break
-                        total += count
-                        if (total > MAX_SWF_BYTES) {
-                            throw EngineException("SWF exceeds the ${MAX_SWF_BYTES / MIB} MiB limit")
+            requireEngineReady()
+            if (!safeName.endsWith(".swf", ignoreCase = true)) throw EngineException("Select an SWF file")
+
+            val id = UUID.randomUUID().toString()
+            val project = projectDir(id)
+            val exportDir = File(project, "export")
+            if (!project.mkdirs() && !project.isDirectory) throw EngineException("Could not create the private SWF project folder")
+            if (!exportDir.mkdirs() && !exportDir.isDirectory) throw EngineException("Could not create the SWF export folder")
+            val source = File(project, "source.swf")
+
+            try {
+                stage("Copying selected SWF into secure app storage…")
+                val input = context.contentResolver.openInputStream(uri)
+                    ?: throw EngineException("Android could not read the selected document")
+                var copied = 0L
+                input.use { stream ->
+                    FileOutputStream(source).use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        var lastReportedMb = 0L
+                        while (true) {
+                            val count = stream.read(buffer)
+                            if (count < 0) break
+                            copied += count
+                            if (copied > MAX_SWF_BYTES) {
+                                throw EngineException("SWF exceeds the ${MAX_SWF_BYTES / MIB} MiB limit")
+                            }
+                            output.write(buffer, 0, count)
+                            val copiedMb = copied / MIB
+                            if (copiedMb >= lastReportedMb + 8L) {
+                                lastReportedMb = copiedMb
+                                onProgress("Copying SWF… ${copiedMb} MiB")
+                            }
                         }
-                        output.write(buffer, 0, count)
+                        output.fd.sync()
                     }
-                    output.fd.sync()
-                    if (total < 8L) throw EngineException("The selected file is too small to be a valid SWF")
                 }
-            }
-            validateSwf(source)
+                DiagnosticLogger.info("SWF_COPY_COMPLETE", "name=$safeName bytes=$copied elapsedMs=${elapsedMs()}")
+                if (copied < 8L) throw EngineException("The selected file is too small to be a valid SWF")
 
-            val swf = loadSwf(source)
-            val packs = as3Packs(swf)
-            if (packs.isEmpty()) {
-                throw EngineException("This SWF does not contain editable ActionScript 3 classes")
-            }
+                stage("Validating SWF header and compression…")
+                validateSwf(source)
+                val signature = FileInputStream(source).use { input -> ByteArray(3).also { input.read(it) }.toString(Charsets.US_ASCII) }
+                DiagnosticLogger.info("SWF_VALIDATED", "signature=$signature bytes=${source.length()}")
 
-            val exportReport = exportScripts(swf, exportDir, packs)
-            val scripts = File(exportDir, "scripts")
-            val count = countAsFiles(scripts)
-            if (!scripts.isDirectory || count == 0) {
-                throw EngineException(
-                    "FFDec loaded ${packs.size} AS3 packages but exported no .as files.\n${exportReport.takeLast(MAX_LOG_CHARS)}"
-                )
-            }
+                stage("Parsing SWF structure with FFDec…")
+                val parseStarted = System.nanoTime()
+                val swf = loadSwf(source)
+                DiagnosticLogger.info("SWF_PARSE_COMPLETE", "elapsedMs=${(System.nanoTime() - parseStarted) / 1_000_000L}")
 
-            writeOriginalSnapshot(project, exportDir)
-            val info = ProjectInfo(id, safeName, count, treeNode(scripts, exportDir))
-            touchProject(project)
-            cleanupProjectsLocked(id)
-            info
+                stage("Indexing ActionScript 3 packages…")
+                val packs = as3Packs(swf)
+                DiagnosticLogger.info("SWF_AS3_INDEX_COMPLETE", "packages=${packs.size} elapsedMs=${elapsedMs()}")
+                if (packs.isEmpty()) {
+                    throw EngineException("This SWF does not contain editable ActionScript 3 classes")
+                }
+
+                stage("Exporting ActionScript 3 classes…")
+                val exportReport = exportScripts(swf, exportDir, packs, onProgress)
+                val scripts = File(exportDir, "scripts")
+                val count = countAsFiles(scripts)
+                DiagnosticLogger.info("SWF_EXPORT_COMPLETE", "packages=${packs.size} scriptFiles=$count elapsedMs=${elapsedMs()} report=${exportReport.takeLast(4_000)}")
+                if (!scripts.isDirectory || count == 0) {
+                    throw EngineException(
+                        "FFDec loaded ${packs.size} AS3 packages but exported no .as files.\n${exportReport.takeLast(MAX_LOG_CHARS)}"
+                    )
+                }
+
+                stage("Saving project index and original-script snapshot…")
+                writeOriginalSnapshot(project, exportDir)
+                val info = ProjectInfo(id, safeName, count, treeNode(scripts, exportDir))
+                touchProject(project)
+                cleanupProjectsLocked(id)
+                DiagnosticLogger.info("SWF_OPEN_SUCCESS", "name=$safeName projectId=$id packages=${packs.size} scriptFiles=$count totalElapsedMs=${elapsedMs()}")
+                onProgress("Loaded ${info.scriptFiles} ActionScript files")
+                info
+            } catch (failure: Throwable) {
+                failureLogged = true
+                DiagnosticLogger.exception("SWF_OPEN_FAILED", failure, "name=$safeName bytesCopied=${source.length()} elapsedMs=${elapsedMs()}")
+                project.deleteRecursively()
+                throw failure
+            }
         } catch (failure: Throwable) {
-            project.deleteRecursively()
+            // Include failures that happen before the project directory is created.
+            if (!failureLogged) DiagnosticLogger.exception("SWF_OPEN_ABORTED", failure, "name=$safeName elapsedMs=${elapsedMs()}")
             throw failure
         }
     }
@@ -476,10 +519,17 @@ class LocalFfdecEngine(private val context: Context) {
         return list.filterNotNull()
     }
 
-    private fun classEntries(packs: List<Any>): List<ClassEntry> {
+    private fun classEntries(packs: List<Any>, onProgress: (String) -> Unit = {}): List<ClassEntry> {
         val result = mutableListOf<ClassEntry>()
         val seen = HashSet<String>()
-        for (pack in packs) {
+        for ((index, pack) in packs.withIndex()) {
+            if (index == 0 || (index + 1) % 25 == 0 || index == packs.lastIndex) {
+                val message = "Indexing AS3 class paths… ${index + 1}/${packs.size}"
+                onProgress(message)
+                if (index == 0 || (index + 1) % 100 == 0 || index == packs.lastIndex) {
+                    DiagnosticLogger.info("SWF_CLASS_INDEX_PROGRESS", message)
+                }
+            }
             val classPath = runCatching { invokeNoArgs(pack, "getClassPath") }.getOrNull() ?: continue
             val simple = runCatching { readPublicField(classPath, "className") as? String }.getOrNull()
                 ?.takeIf(::isSafeClassSegment) ?: continue
@@ -491,7 +541,12 @@ class LocalFfdecEngine(private val context: Context) {
         return result.sortedBy { it.fullName }
     }
 
-    private fun exportScripts(swf: Any, exportRoot: File, packs: List<Any>): String {
+    private fun exportScripts(
+        swf: Any,
+        exportRoot: File,
+        packs: List<Any>,
+        onProgress: (String) -> Unit = {},
+    ): String {
         exportRoot.deleteRecursively()
         exportRoot.mkdirs()
 
@@ -503,7 +558,7 @@ class LocalFfdecEngine(private val context: Context) {
             ?: invokeNoArgs(swf, "getAbcIndex")
             ?: throw EngineException("FFDec SWF did not provide an ABC index for script export")
 
-        val entries = classEntries(packs)
+        val entries = classEntries(packs) { progress -> onProgress(progress) }
         val scriptsRoot = File(exportRoot, "scripts")
         if (!scriptsRoot.mkdirs() && !scriptsRoot.isDirectory) {
             throw EngineException("Could not create the AS3 scripts export directory")
@@ -511,7 +566,15 @@ class LocalFfdecEngine(private val context: Context) {
 
         var exportedByScriptPack = 0
         val targetFiles = HashMap<String, File>()
-        for (entry in entries) {
+        val exportStarted = System.nanoTime()
+        for ((entryIndex, entry) in entries.withIndex()) {
+            if (entryIndex == 0 || (entryIndex + 1) % 10 == 0 || entryIndex == entries.lastIndex) {
+                val message = "Exporting AS3 classes… ${entryIndex + 1}/${entries.size}"
+                onProgress(message)
+                if (entryIndex == 0 || (entryIndex + 1) % 50 == 0 || entryIndex == entries.lastIndex) {
+                    DiagnosticLogger.info("SWF_EXPORT_PROGRESS", "$message elapsedMs=${(System.nanoTime() - exportStarted) / 1_000_000L}")
+                }
+            }
             // FFDec 26.6.0 exports one AS3 ScriptPack at a time. Its public API is
             // getExportFile(String, ScriptExportSettings) followed by
             // export(AbcIndexing, File, ScriptExportSettings, boolean).
@@ -548,6 +611,9 @@ class LocalFfdecEngine(private val context: Context) {
         // toSource() fallback to fill files omitted or left empty by a partial export.
         var fallbackCount = 0
         for ((index, entry) in entries.withIndex()) {
+            if (index == 0 || (index + 1) % 10 == 0 || index == entries.lastIndex) {
+                onProgress("Recovering missing AS3 exports… ${index + 1}/${entries.size}")
+            }
             val expected = targetFiles[entry.fullName] ?: classScriptFile(scriptsRoot, entry)
             if (expected.isFile && expected.length() > 0L) continue
             val source = try {

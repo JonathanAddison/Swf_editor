@@ -3,6 +3,11 @@ package dev.flashforge.app
 import android.content.Context
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.os.Build
+import android.content.pm.PackageManager
 import java.io.File
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -87,6 +92,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
+import java.util.concurrent.atomic.AtomicReference
 
 private val Ink = Color(0xFF080D1B)
 private val Panel = Color(0xFF111A2C)
@@ -99,7 +106,36 @@ private val Muted = Color(0xFF9EACC3)
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        DiagnosticLogger.initialize(applicationContext)
+        DiagnosticLogger.info("ACTIVITY_CREATE", "savedInstanceState=${savedInstanceState != null}")
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.O..Build.VERSION_CODES.P &&
+            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), LEGACY_DOWNLOADS_PERMISSION_REQUEST)
+        } else {
+            DiagnosticLogger.enableLegacyDownloads(applicationContext)
+        }
         setContent { FlashForgeApp() }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        DiagnosticLogger.info("ACTIVITY_RESUME", "FlashForge entered foreground")
+    }
+
+    @Deprecated("Deprecated in Android; retained for API 26-28 Downloads compatibility")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == LEGACY_DOWNLOADS_PERMISSION_REQUEST) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                DiagnosticLogger.enableLegacyDownloads(applicationContext)
+            } else {
+                DiagnosticLogger.warn("LEGACY_DOWNLOADS_PERMISSION_DENIED", "Crash-safe diagnostics remain in app-private storage")
+            }
+        }
+    }
+
+    private companion object {
+        const val LEGACY_DOWNLOADS_PERMISSION_REQUEST = 4731
     }
 }
 
@@ -143,8 +179,9 @@ private fun FlashForgeApp() {
     var pendingSwfPath by rememberSaveable { mutableStateOf("") }
 
     fun reportFailure(t: Throwable) {
-        error = t.message ?: "Unknown error"
-        status = "Action failed"
+        DiagnosticLogger.exception("UI_ACTION_FAILED", t, "projectId=${projectId.take(36)} status=$status")
+        error = t.message ?: t.javaClass.simpleName.ifBlank { "Unknown error" }
+        status = "Action failed · diagnostic report saved"
     }
 
     fun managedBuildOutput(path: String): File? = runCatching {
@@ -219,9 +256,11 @@ private fun FlashForgeApp() {
     LaunchedEffect(Unit) {
         busy = true
         status = "Verifying embedded FFDec Java classes…"
+        DiagnosticLogger.info("ENGINE_INIT_BEGIN", "Starting FFDec class and API verification")
         try {
             status = withContext(Dispatchers.IO) { localEngine.ensureReady() }
             engineReady = true
+            DiagnosticLogger.info("ENGINE_INIT_SUCCESS", status)
             restoreSavedProject()
         } catch (t: Throwable) {
             reportFailure(t)
@@ -248,19 +287,52 @@ private fun FlashForgeApp() {
     val openSwf = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null && !engineReady) {
             error = "The embedded FFDec engine is still initializing or failed its verification. Open Engine Status first."
+            DiagnosticLogger.warn("SWF_PICKER_REJECTED", "Engine was not ready when a document was returned")
         } else if (uri != null && busy) {
             error = "Wait for the current operation to finish before opening another SWF."
+            DiagnosticLogger.warn("SWF_PICKER_REJECTED", "Another operation was already active")
         } else if (uri != null && dirty) {
             error = "Save the open AS3 file before opening another SWF project."
+            DiagnosticLogger.warn("SWF_PICKER_REJECTED", "Editor contains unsaved changes")
         } else if (uri != null) {
             scope.launch {
                 busy = true
                 error = ""
                 status = "Opening SWF with the embedded FFDec engine…"
+                val startedAt = SystemClock.elapsedRealtime()
+                val currentStage = AtomicReference(status)
+                val mainHandler = Handler(Looper.getMainLooper())
+                var outcome = "failed"
+                DiagnosticLogger.beginOperation("open-swf")
+                DiagnosticLogger.info(
+                    "SWF_OPEN_REQUEST",
+                    "authority=${uri.authority ?: "unknown"} scheme=${uri.scheme ?: "unknown"} name lookup pending",
+                )
+                val watchdog = scope.launch {
+                    while (true) {
+                        delay(20_000)
+                        val elapsedSeconds = (SystemClock.elapsedRealtime() - startedAt) / 1_000L
+                        val stage = currentStage.get()
+                        val runtime = Runtime.getRuntime()
+                        val usedHeap = runtime.totalMemory() - runtime.freeMemory()
+                        DiagnosticLogger.warn(
+                            "SWF_OPEN_STILL_RUNNING",
+                            "elapsedSeconds=$elapsedSeconds stage=$stage usedHeapBytes=$usedHeap maxHeapBytes=${runtime.maxMemory()} thread=${Thread.currentThread().name}",
+                        )
+                        status = "$stage · ${elapsedSeconds}s"
+                    }
+                }
                 try {
-                    val name = displayName(context, uri)
+                    val name = withContext(Dispatchers.IO) { displayName(context, uri) }
+                    currentStage.set("Preparing $name")
+                    DiagnosticLogger.info("SWF_OPEN_DOCUMENT", "displayName=$name")
                     check(engineReady) { "The embedded FFDec engine is not ready yet" }
-                    val result = withContext(Dispatchers.IO) { localEngine.openProject(uri, name) }
+                    val result = withContext(Dispatchers.IO) {
+                        localEngine.openProject(uri, name) { stage ->
+                            currentStage.set(stage)
+                            mainHandler.post { if (busy) status = stage }
+                        }
+                    }
                     projectId = result.id
                     projectName = result.name
                     preferences.edit()
@@ -284,8 +356,17 @@ private fun FlashForgeApp() {
                     editorFindQuery = ""
                     activeTabName = WorkspaceTab.TREE.name
                     status = "${result.scriptFiles} ActionScript files indexed · on-device"
-                } catch (t: Throwable) { reportFailure(t) }
-                finally { busy = false }
+                    outcome = "success"
+                } catch (cancelled: CancellationException) {
+                    DiagnosticLogger.warn("SWF_OPEN_CANCELLED", "Coroutine was cancelled after ${(SystemClock.elapsedRealtime() - startedAt) / 1_000L}s; FFDec work may have been interrupted")
+                    throw cancelled
+                } catch (t: Throwable) {
+                    reportFailure(t)
+                } finally {
+                    watchdog.cancel()
+                    DiagnosticLogger.endOperation("open-swf", "$outcome elapsedMs=${SystemClock.elapsedRealtime() - startedAt}")
+                    busy = false
+                }
             }
         }
     }
@@ -639,10 +720,17 @@ private fun FlashForgeApp() {
             if (busy) {
                 Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.18f)), contentAlignment = Alignment.Center) {
                     Surface(color = Panel2, shape = RoundedCornerShape(20.dp), shadowElevation = 14.dp) {
-                        Row(Modifier.padding(horizontal = 22.dp, vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = Cyan)
                             Spacer(Modifier.width(12.dp))
-                            Text("Processing…", fontWeight = FontWeight.SemiBold)
+                            Column(Modifier.width(245.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text("Processing…", fontWeight = FontWeight.SemiBold)
+                                Text(status, color = Muted, fontSize = 10.sp, maxLines = 2)
+                                Text("Diagnostics are being saved", color = Cyan, fontSize = 9.sp)
+                            }
                         }
                     }
                 }
@@ -661,6 +749,9 @@ private fun FlashForgeApp() {
                         Text("• JPEXS FFDec 26.6.0 Java libraries\n• Direct execution on Android ART\n• One architecture-independent APK\n• App-private SWF and AS3 project storage", color = Color(0xFFD2DEEF), fontSize = 11.sp, lineHeight = 17.sp)
                         Text(if (engineReady) "Engine check: successful" else "Engine check: not ready", color = if (engineReady) Mint else Color(0xFFFFC07A), fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         Text("FFDec runs as Java code inside this Android app. No Debian rootfs, PRoot, separate JVM, or first-launch runtime extraction is used.", color = Muted, fontSize = 10.sp)
+                        Text("Diagnostics and crash reports", color = Cyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text(DiagnosticLogger.locationLabel(), color = Color(0xFFD2DEEF), fontSize = 11.sp)
+                        Text("SWF loading records separate copy, validation, parsing, AS3 indexing and export stages. Long-running stages are logged every 20 seconds. Reports do not include SWF contents.", color = Muted, fontSize = 10.sp, lineHeight = 15.sp)
                     }
                 },
                 confirmButton = {

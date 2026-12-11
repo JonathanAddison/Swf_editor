@@ -1,0 +1,256 @@
+package de.sponsorads.thesign.view.components.purchase_overlays.boosts
+{
+   import com.greensock.TweenLite;
+   import de.sponsorads.thesign.view.MainView;
+   import de.sponsorads.thesign.view.components.PurchaseOverlayCloseButton;
+   import de.sponsorads.thesign.view.components.chat.entries.EmptySpace;
+   import de.sponsorads.thesign.view.components.header.CurrencyShow;
+   import feathers.controls.Label;
+   import feathers.controls.ScrollBar;
+   import feathers.controls.ScrollContainer;
+   import feathers.controls.text.BitmapFontTextRenderer;
+   import feathers.core.ITextRenderer;
+   import feathers.text.BitmapFontTextFormat;
+   import starling.display.Image;
+   import starling.display.Sprite;
+   import starling.events.Event;
+   import starling.events.Touch;
+   import starling.events.TouchEvent;
+   
+   public class KeyBoostOverlay extends MainView
+   {
+      
+      private const ANIMATION_SPEED:Number = 0.2;
+      
+      private var bg:Image;
+      
+      private var bg_container:Image;
+      
+      private var overlaySprite:Sprite;
+      
+      private var headerSprite:Sprite;
+      
+      private var itemsSprite:Sprite;
+      
+      private var itemContainer:ScrollContainer;
+      
+      private var scrollimage:Image;
+      
+      private var currencyShow:CurrencyShow;
+      
+      private var headerLabel:Label;
+      
+      private var closeBtn:PurchaseOverlayCloseButton;
+      
+      public function KeyBoostOverlay()
+      {
+         super();
+         this.addEventListener("addedToStage",onAddedToStage);
+         this.addEventListener("removedFromStage",onRemovedFromStage);
+      }
+      
+      private function onAddedToStage(param1:Event) : void
+      {
+         var head_bg:Image;
+         var event:Event = param1;
+         this.removeEventListener("addedToStage",onAddedToStage);
+         bg = app.assets.getTextureAsImage("trans");
+         bg.width = app.config.stageWidth;
+         bg.height = app.config.stageHeight;
+         bg.x = 0;
+         bg.y = 0;
+         bg.alpha = 0.7;
+         bg.color = 0;
+         addChild(bg);
+         overlaySprite = new Sprite();
+         addChild(overlaySprite);
+         headerSprite = new Sprite();
+         headerSprite.x = 0;
+         headerSprite.y = 0;
+         overlaySprite.addChild(headerSprite);
+         head_bg = app.assets.getTextureAsImage("header_bg");
+         head_bg.width = app.config.stageWidth;
+         head_bg.height = 90 * app.config.stageScaleY;
+         head_bg.x = 0;
+         head_bg.y = 0;
+         head_bg.color = 4342338;
+         headerSprite.addChild(head_bg);
+         this.currencyShow = new CurrencyShow("left");
+         headerSprite.addChild(this.currencyShow);
+         this.currencyShow.x = 13;
+         this.currencyShow.y = 0;
+         this.currencyShow.deactivateClickEvents();
+         headerLabel = new Label();
+         headerLabel.width = app.config.stageWidth;
+         headerLabel.x = 0;
+         headerLabel.y = 20 * app.config.stageScaleY;
+         headerLabel.textRendererFactory = function():ITextRenderer
+         {
+            return new BitmapFontTextRenderer();
+         };
+         headerLabel.textRendererProperties.textFormat = new BitmapFontTextFormat("Roboto-Regular",28 * app.config.stageScaleY,16777215,"center",7);
+         headerLabel.textRendererProperties.wordWrap = true;
+         headerLabel.text = app.langModel.getLang("Key-Boosts hinzufügen");
+         headerLabel.touchable = false;
+         headerSprite.addChild(headerLabel);
+         headerLabel.validate();
+         closeBtn = new PurchaseOverlayCloseButton();
+         headerSprite.addChild(closeBtn);
+         closeBtn.alignPivot("left","top");
+         closeBtn.x = app.config.stageWidth - closeBtn.width;
+         closeBtn.y = 0;
+         closeBtn.addEventListener("purchaseOverlayCloseClicked",onHide);
+         scrollimage = app.assets.getTextureAsImage("scrollbar");
+         scrollimage.width = 7 * app.config.stageScaleX;
+         scrollimage.height = 169 * app.config.stageScaleY;
+         bg_container = app.assets.getTextureAsImage("trans_white");
+         bg_container.width = app.config.stageWidth;
+         bg_container.height = app.config.stageHeight - (headerSprite.y + headerSprite.height) - app.config.getSafeSpace();
+         bg_container.x = 0;
+         bg_container.y = headerSprite.y + headerSprite.height - 15 * app.config.stageScaleY;
+         bg_container.alpha = 1;
+         bg_container.color = 0;
+         overlaySprite.addChild(bg_container);
+         itemContainer = new ScrollContainer();
+         itemContainer.isChildFocusEnabled = true;
+         itemContainer.decelerationRate = 0.99;
+         itemContainer.hasElasticEdges = true;
+         itemContainer.minimumDragDistance = 0.34;
+         itemContainer.minimumPageThrowVelocity = 3;
+         itemContainer.throwElasticity = 0.05;
+         itemContainer.width = bg_container.width;
+         itemContainer.height = bg_container.height;
+         itemContainer.x = 0;
+         itemContainer.y = bg_container.y;
+         itemContainer.horizontalScrollPolicy = "off";
+         itemContainer.verticalScrollPolicy = "on";
+         itemContainer.verticalScrollBarFactory = function():ScrollBar
+         {
+            var _loc1_:ScrollBar = new ScrollBar();
+            _loc1_.direction = "vertical";
+            _loc1_.trackLayoutMode = "single";
+            _loc1_.thumbProperties.defaultSkin = scrollimage;
+            _loc1_.thumbProperties.downSkin = scrollimage;
+            _loc1_.thumbProperties.height = scrollimage.height;
+            return _loc1_;
+         };
+         overlaySprite.addChild(itemContainer);
+         this.setupItemsStart();
+         this.visible = false;
+         bg.addEventListener("touch",touchHandlerBg);
+      }
+      
+      private function touchHandlerBg(param1:TouchEvent) : void
+      {
+         var _loc2_:Touch = param1.getTouch(this);
+         if(_loc2_ != null && _loc2_.phase == "ended")
+         {
+            this.hide();
+         }
+      }
+      
+      private function onHide(param1:Event) : void
+      {
+         this.hide();
+      }
+      
+      private function setupItemsStart() : void
+      {
+         app.startLoading();
+         app.iapsLifesModel.getIaps(setupItems,"boost_key");
+      }
+      
+      private function setupItems(param1:Array) : void
+      {
+         var _loc2_:KeyBoostEntry = null;
+         var _loc4_:int = 0;
+         var _loc3_:int = 15 * app.config.stageScaleY;
+         _loc4_ = 0;
+         while(_loc4_ < param1.length)
+         {
+            _loc2_ = new KeyBoostEntry(param1[_loc4_]);
+            itemContainer.addChild(_loc2_);
+            _loc2_.alignPivot("center","top");
+            _loc2_.x = app.config.stageWidth * 0.5;
+            _loc2_.y = _loc3_;
+            _loc2_.addEventListener("touch",onItemClicked);
+            _loc3_ += _loc2_.height + 15 * app.config.stageScaleY;
+            _loc4_++;
+         }
+         var _loc5_:EmptySpace = new EmptySpace();
+         _loc5_.width = 1;
+         _loc5_.height = 50 * app.config.stageScaleY;
+         _loc5_.x = 0;
+         _loc5_.y = _loc3_;
+         itemContainer.addChild(_loc5_);
+         overlaySprite.alignPivot("left","bottom");
+         overlaySprite.x = 0;
+         overlaySprite.y = app.config.stageHeight + overlaySprite.height;
+         app.stopLoading();
+         this.show();
+      }
+      
+      private function onItemClicked(param1:TouchEvent) : void
+      {
+         if(itemContainer.isScrolling)
+         {
+            return;
+         }
+         var _loc2_:Touch = param1.getTouch(this);
+         var _loc3_:KeyBoostEntry = KeyBoostEntry(param1.currentTarget);
+         if(_loc2_ != null && _loc2_.phase == "ended")
+         {
+            if(app.changeCurrency(int(_loc3_.item.price) * -1))
+            {
+               app.settingsModel.saveEvent({
+                  "kind":"boost_bought",
+                  "boost_kind":"key",
+                  "boost_amount":int(_loc3_.item.quantity),
+                  "price":int(_loc3_.item.price)
+               });
+               app.changeBoostAmount("key",int(_loc3_.item.quantity));
+            }
+            else
+            {
+               app.addPendingPurchase("key",_loc3_.item.quantity,int(_loc3_.item.price));
+            }
+            this.hide();
+         }
+      }
+      
+      public function show() : void
+      {
+         TweenLite.killTweensOf(this);
+         this.visible = true;
+         TweenLite.to(bg,0.4,{"alpha":0.6});
+         TweenLite.to(overlaySprite,0.2,{"y":app.config.stageHeight});
+      }
+      
+      public function hide() : void
+      {
+         TweenLite.killTweensOf(this);
+         TweenLite.to(bg,0.4,{"alpha":0});
+         TweenLite.to(overlaySprite,0.2,{
+            "y":app.config.stageHeight + overlaySprite.height,
+            "onComplete":hideFinished
+         });
+      }
+      
+      private function hideFinished() : void
+      {
+         this.visible = false;
+      }
+      
+      private function onRemovedFromStage(param1:Event) : void
+      {
+         this.removeEventListener("removedFromStage",onRemovedFromStage);
+         bg.removeEventListener("touch",touchHandlerBg);
+      }
+      
+      override public function dispose() : void
+      {
+         super.dispose();
+      }
+   }
+}
+

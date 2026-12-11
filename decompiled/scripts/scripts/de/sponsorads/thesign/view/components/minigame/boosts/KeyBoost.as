@@ -1,0 +1,126 @@
+package de.sponsorads.thesign.view.components.minigame.boosts
+{
+   import com.greensock.TweenMax;
+   import feathers.controls.Label;
+   import feathers.text.BitmapFontTextFormat;
+   import starling.display.Image;
+   import starling.events.Event;
+   
+   public class KeyBoost extends Boost
+   {
+      
+      public var boostSetting:Object;
+      
+      public var currentAmount:Number = -1;
+      
+      private var boost:Image;
+      
+      private var boostLabel:Label;
+      
+      public function KeyBoost()
+      {
+         super();
+         this.type = "key";
+         this.boostSetting = app.gameboostsModel.getBoostByType(type);
+         this.addEventListener("addedToStage",onAddedToStage);
+         this.addEventListener("removedFromStage",onRemovedFromStage);
+      }
+      
+      private function onAddedToStage(param1:Event) : void
+      {
+         this.removeEventListener("addedToStage",onAddedToStage);
+         this.isActivated = app.tutorialsModel.getTutorialByKind("boost_key_activation").status == 1;
+         this.setActivated(this.isActivated);
+         boostLabel = new Label();
+         boostLabel.width = 40 * app.config.stageScaleY;
+         boostLabel.text = "0";
+         boostLabel.textRendererProperties.textFormat = new BitmapFontTextFormat("Roboto-Regular",20 * app.config.stageScaleY,16777215,"center");
+         boostLabel.textRendererProperties.wordWrap = false;
+         addChild(boostLabel);
+         boostLabel.validate();
+         boostLabel.alignPivot("center","center");
+         boostLabel.x = 16 * app.config.stageScaleY;
+         boostLabel.y = 23 * app.config.stageScaleY + boostLabel.height * 0.5;
+         if(this.isActivated)
+         {
+            boostLabel.visible = true;
+         }
+         else
+         {
+            boostLabel.visible = false;
+         }
+         app.gameboostsModel.addEventListener("boostHasChanged",onBoostChanged);
+         this.setAmount(boostSetting.amount);
+      }
+      
+      public function setActivated(param1:Boolean) : void
+      {
+         this.isActivated = param1;
+         var _loc2_:String = this.isActivated ? "boost_icon_key" : "boost_icon_empty";
+         if(boost != null && this.contains(boost))
+         {
+            this.removeChild(boost);
+         }
+         boost = app.assets.getTextureAsImage(_loc2_);
+         boost.width = 101 * app.config.stageScaleY;
+         boost.height = 64 * app.config.stageScaleY;
+         boost.x = 0;
+         boost.y = 0;
+         addChildAt(boost,0);
+         if(boostLabel != null)
+         {
+            if(this.isActivated)
+            {
+               boostLabel.visible = true;
+            }
+            else
+            {
+               boostLabel.visible = false;
+            }
+         }
+      }
+      
+      private function onBoostChanged(param1:Event) : void
+      {
+         if(boostSetting.amount != this.currentAmount)
+         {
+            this.setAmount(boostSetting.amount);
+         }
+      }
+      
+      public function setAmount(param1:Number) : void
+      {
+         currentAmount = param1;
+         if(param1 > 99)
+         {
+            boostLabel.text = "99";
+         }
+         else
+         {
+            boostLabel.text = param1 > 0 ? String(param1) : "+";
+         }
+         TweenMax.to(boostLabel,0.2,{
+            "scaleX":1.6,
+            "scaleY":1.6
+         });
+         TweenMax.to(boostLabel,0.2,{
+            "delay":0.2,
+            "scaleX":1,
+            "scaleY":1
+         });
+      }
+      
+      private function onRemovedFromStage(param1:Event) : void
+      {
+         this.removeEventListener("removedFromStage",onRemovedFromStage);
+         TweenMax.killTweensOf(boostLabel);
+         app.gameboostsModel.removeEventListener("boostHasChanged",onBoostChanged);
+      }
+      
+      override public function dispose() : void
+      {
+         super.dispose();
+      }
+   }
+}
+

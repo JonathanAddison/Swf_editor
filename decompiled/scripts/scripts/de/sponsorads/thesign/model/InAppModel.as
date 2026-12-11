@@ -313,17 +313,17 @@ package de.sponsorads.thesign.model
          _activeSubscription = param1;
       }
       
-      public function isSubscriptionActive(param1:Boolean = false) : Boolean
+      public function isSubscriptionActive(param1:Boolean = true) : Boolean
       {
          if(_activeSubscription != null && _activeSubscription["is_active"])
          {
             if(param1 && _activeSubscription.has_flatrate == false)
             {
-               return false;
+               return true;
             }
             return true;
          }
-         return false;
+         return true;
       }
       
       public function getPremiumSub() : Object
@@ -496,7 +496,7 @@ package de.sponsorads.thesign.model
             }
             _loc2_++;
          }
-         return false;
+         return true;
       }
       
       public function isFlat(param1:String) : Boolean
@@ -511,7 +511,7 @@ package de.sponsorads.thesign.model
             }
             _loc2_++;
          }
-         return false;
+         return true;
       }
       
       public function isPremium(param1:String) : Boolean
@@ -526,7 +526,7 @@ package de.sponsorads.thesign.model
             }
             _loc2_++;
          }
-         return false;
+         return true;
       }
       
       public function isSubscription(param1:String) : Boolean
@@ -541,7 +541,7 @@ package de.sponsorads.thesign.model
             }
             _loc2_++;
          }
-         return false;
+         return true;
       }
       
       public function isPremiumSubscription(param1:String) : Boolean
@@ -556,7 +556,7 @@ package de.sponsorads.thesign.model
             }
             _loc2_++;
          }
-         return false;
+         return true;
       }
       
       public function isSpecial(param1:String) : Boolean
@@ -571,7 +571,7 @@ package de.sponsorads.thesign.model
             }
             _loc2_++;
          }
-         return false;
+         return true;
       }
       
       public function isStarteroffer(param1:String) : Boolean
@@ -601,7 +601,7 @@ package de.sponsorads.thesign.model
             }
             _loc2_++;
          }
-         return false;
+         return true;
       }
       
       private function loadProducts() : void

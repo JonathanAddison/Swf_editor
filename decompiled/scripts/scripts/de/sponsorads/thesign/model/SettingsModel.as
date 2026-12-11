@@ -633,7 +633,7 @@ package de.sponsorads.thesign.model
          {
             return true;
          }
-         return false;
+         return true;
       }
       
       public function hasPremium() : Boolean
@@ -648,7 +648,7 @@ package de.sponsorads.thesign.model
          {
             return true;
          }
-         return false;
+         return true;
       }
       
       public function onExecFinish(param1:int = 0) : void

@@ -29,6 +29,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -50,7 +54,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -61,7 +64,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -73,6 +75,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -82,9 +85,15 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -139,6 +148,11 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private val StringSetSaver = listSaver<Set<String>, String>(
+    save = { it.toList() },
+    restore = { it.toSet() },
+)
+
 private enum class WorkspaceTab(val label: String) { TREE("Tree"), SEARCH("Search"), EDITOR("Editor"), BUILD("Build") }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -153,14 +167,31 @@ private fun FlashForgeApp() {
 
     var engineReady by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var playerGlobalInfo by remember { mutableStateOf("Checking PlayerGlobal compiler library…") }
     var projectId by remember { mutableStateOf("") }
     var projectName by remember { mutableStateOf("") }
     var rootNode by remember { mutableStateOf<TreeNode?>(null) }
+    var expandedTreePaths by rememberSaveable(projectId, stateSaver = StringSetSaver) {
+        mutableStateOf(
+            if (projectId.isBlank()) emptySet()
+            else preferences.getStringSet("expanded_tree_paths_$projectId", setOf("scripts"))?.toSet() ?: setOf("scripts")
+        )
+    }
+    var expandedSearchPaths by rememberSaveable(projectId, stateSaver = StringSetSaver) {
+        mutableStateOf(
+            if (projectId.isBlank()) setOf("scripts")
+            else preferences.getStringSet("expanded_search_paths_$projectId", setOf("scripts"))?.toSet() ?: setOf("scripts")
+        )
+    }
+    var showSearchTools by rememberSaveable(projectId) { mutableStateOf(false) }
+    val treeListState = rememberLazyListState()
+    val searchListState = rememberLazyListState()
     var activeTabName by rememberSaveable { mutableStateOf(WorkspaceTab.TREE.name) }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Preparing embedded FFDec classes…") }
     var error by remember { mutableStateOf("") }
     var selectedPath by rememberSaveable { mutableStateOf("") }
+    var editorReturnTabName by rememberSaveable { mutableStateOf(WorkspaceTab.TREE.name) }
     var editorText by remember { mutableStateOf("") }
     var savedEditorText by remember { mutableStateOf("") }
     var editorFindQuery by rememberSaveable { mutableStateOf("") }
@@ -233,6 +264,8 @@ private fun FlashForgeApp() {
                     savedEditorText = sourceText
                     dirty = editorText != savedEditorText
                     if (dirty) activeTabName = WorkspaceTab.EDITOR.name
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (_: Throwable) {
                     selectedPath = ""
                     editorText = ""
@@ -245,6 +278,8 @@ private fun FlashForgeApp() {
             }
             if (activeTabName == WorkspaceTab.SEARCH.name) activeTabName = WorkspaceTab.TREE.name
             status = "Restored ${restored.scriptFiles} ActionScript files · ${restored.name}"
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (restoreError: Throwable) {
             reportFailure(restoreError)
             projectId = ""
@@ -259,9 +294,14 @@ private fun FlashForgeApp() {
         DiagnosticLogger.info("ENGINE_INIT_BEGIN", "Starting FFDec class and API verification")
         try {
             status = withContext(Dispatchers.IO) { localEngine.ensureReady() }
+            playerGlobalInfo = withContext(Dispatchers.IO) { localEngine.playerGlobalStatus() }
             engineReady = true
             DiagnosticLogger.info("ENGINE_INIT_SUCCESS", status)
             restoreSavedProject()
+        } catch (cancelled: CancellationException) {
+            // A recreated Activity cancels its previous composition. That is not an
+            // engine crash; the new composition performs its own readiness check.
+            throw cancelled
         } catch (t: Throwable) {
             reportFailure(t)
             engineReady = false
@@ -273,13 +313,46 @@ private fun FlashForgeApp() {
         }
     }
 
+    LaunchedEffect(projectId, expandedTreePaths, expandedSearchPaths) {
+        if (projectId.isNotBlank()) {
+            preferences.edit()
+                .putStringSet("expanded_tree_paths_$projectId", HashSet(expandedTreePaths))
+                .putStringSet("expanded_search_paths_$projectId", HashSet(expandedSearchPaths))
+                .apply()
+        }
+    }
+
     LaunchedEffect(projectId, selectedPath, editorText, dirty) {
         if (dirty && projectId.isNotBlank() && selectedPath.isNotBlank()) {
             delay(650)
-            runCatching {
+            try {
                 withContext(Dispatchers.IO) { localEngine.saveDraft(projectId, selectedPath, editorText) }
-            }.onFailure { draftError ->
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (draftError: Throwable) {
                 error = "Could not preserve the editor draft: ${draftError.message ?: "storage error"}"
+            }
+        }
+    }
+
+    val playerGlobalPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                busy = true
+                status = "Installing PlayerGlobal compiler library…"
+                try {
+                    playerGlobalInfo = withContext(Dispatchers.IO) { localEngine.installPlayerGlobal(uri) }
+                    status = playerGlobalInfo
+                    error = ""
+                    DiagnosticLogger.info("PLAYERGLOBAL_READY", playerGlobalInfo)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    reportFailure(failure)
+                    playerGlobalInfo = "PlayerGlobal installation failed: ${failure.message ?: failure.javaClass.simpleName}"
+                } finally {
+                    busy = false
+                }
             }
         }
     }
@@ -354,6 +427,7 @@ private fun FlashForgeApp() {
                     resultFilter = ""
                     appliedResultFilter = ""
                     editorFindQuery = ""
+                    editorReturnTabName = WorkspaceTab.TREE.name
                     activeTabName = WorkspaceTab.TREE.name
                     status = "${result.scriptFiles} ActionScript files indexed · on-device"
                     outcome = "success"
@@ -389,6 +463,8 @@ private fun FlashForgeApp() {
                         }
                     }
                     status = "Rebuilt SWF saved successfully"
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (t: Throwable) { reportFailure(t) }
                 finally {
                     builtFile.delete()
@@ -417,7 +493,10 @@ private fun FlashForgeApp() {
                 savedEditorText = loadedText
                 selectedPath = path
                 dirty = editorText != savedEditorText
+                editorReturnTabName = activeTabName.takeIf { it == WorkspaceTab.SEARCH.name } ?: WorkspaceTab.TREE.name
                 activeTabName = WorkspaceTab.EDITOR.name
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (t: Throwable) { reportFailure(t) }
             finally { busy = false }
         }
@@ -445,6 +524,8 @@ private fun FlashForgeApp() {
                 } else {
                     "Saved ${pathSnapshot.substringAfterLast('/')}"
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (t: Throwable) { reportFailure(t) }
             finally { busy = false }
         }
@@ -467,11 +548,15 @@ private fun FlashForgeApp() {
                 executedSearchQuery = querySnapshot
                 executedSearchCaseSensitive = caseSnapshot
                 visibleSearchResults = result.results
+                expandedSearchPaths = searchDirectoryPaths(result.results)
+                preferences.edit().putStringSet("expanded_search_paths_$projectId", HashSet(expandedSearchPaths)).apply()
                 searchFilesCount = result.files
                 searchMatchesCount = result.totalMatches
                 resultFilter = ""
                 appliedResultFilter = ""
                 status = "${result.totalMatches} matches across ${result.files} files"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (t: Throwable) { reportFailure(t) }
             finally { busy = false }
         }
@@ -499,8 +584,12 @@ private fun FlashForgeApp() {
                     localEngine.searchWithinResults(projectId, filterSnapshot, paths, caseSnapshot)
                 }
                 visibleSearchResults = narrowed.results
+                expandedSearchPaths = searchDirectoryPaths(narrowed.results) + expandedSearchPaths
+                preferences.edit().putStringSet("expanded_search_paths_$projectId", HashSet(expandedSearchPaths)).apply()
                 appliedResultFilter = filterSnapshot
                 status = "${narrowed.totalMatches} filter matches across ${narrowed.files} original result files"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (t: Throwable) { reportFailure(t) }
             finally { busy = false }
         }
@@ -549,8 +638,12 @@ private fun FlashForgeApp() {
                 }
                 searchResults = refreshedSearch.results
                 visibleSearchResults = refreshedSearch.results
+                expandedSearchPaths = searchDirectoryPaths(refreshedSearch.results) + expandedSearchPaths
+                preferences.edit().putStringSet("expanded_search_paths_$projectId", HashSet(expandedSearchPaths)).apply()
                 searchFilesCount = refreshedSearch.files
                 searchMatchesCount = refreshedSearch.totalMatches
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (t: Throwable) { reportFailure(t) }
             finally { busy = false }
         }
@@ -589,6 +682,8 @@ private fun FlashForgeApp() {
                     outputFile.delete()
                     throw t
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (t: Throwable) { reportFailure(t) }
             finally { busy = false }
         }
@@ -679,7 +774,21 @@ private fun FlashForgeApp() {
                     )
                 } else {
                     when (WorkspaceTab.entries.firstOrNull { it.name == activeTabName } ?: WorkspaceTab.TREE) {
-                        WorkspaceTab.TREE -> TreePanel(rootNode, selectedPath, ::openSource)
+                        WorkspaceTab.TREE -> TreePanel(
+                            root = rootNode,
+                            selectedPath = selectedPath,
+                            expandedPaths = expandedTreePaths,
+                            onToggle = { path ->
+                                val next = expandedTreePaths.toMutableSet()
+                                if (!next.add(path)) next.remove(path)
+                                expandedTreePaths = next
+                                if (projectId.isNotBlank()) {
+                                    preferences.edit().putStringSet("expanded_tree_paths_$projectId", HashSet(next)).apply()
+                                }
+                            },
+                            onOpen = ::openSource,
+                            listState = treeListState,
+                        )
                         WorkspaceTab.SEARCH -> SearchPanel(
                             query = searchQuery,
                             onQuery = { searchQuery = it },
@@ -693,10 +802,21 @@ private fun FlashForgeApp() {
                             onCaseSensitive = { caseSensitive = it },
                             hits = visibleSearchResults,
                             filesCount = searchFilesCount,
-                            matchesCount = searchMatchesCount,
                             onSearch = ::runSearch,
                             onReplace = ::replaceSearchResults,
+                            expandedPaths = expandedSearchPaths,
+                            onTogglePath = { path ->
+                                val next = expandedSearchPaths.toMutableSet()
+                                if (!next.add(path)) next.remove(path)
+                                expandedSearchPaths = next
+                                if (projectId.isNotBlank()) {
+                                    preferences.edit().putStringSet("expanded_search_paths_$projectId", HashSet(next)).apply()
+                                }
+                            },
+                            showTools = showSearchTools,
+                            onToggleTools = { showSearchTools = !showSearchTools },
                             onOpen = ::openSource,
+                            listState = searchListState,
                         )
                         WorkspaceTab.EDITOR -> EditorPanel(
                             path = selectedPath,
@@ -706,11 +826,17 @@ private fun FlashForgeApp() {
                             onFindQuery = { editorFindQuery = it },
                             onContent = { editorText = it; dirty = it != savedEditorText },
                             onSave = ::saveCurrentFile,
+                            returnLabel = if (editorReturnTabName == WorkspaceTab.SEARCH.name) "Search" else "Tree",
+                            onReturn = { activeTabName = editorReturnTabName },
                         )
                         WorkspaceTab.BUILD -> BuildPanel(
                             projectName = projectName,
                             dirty = dirty,
                             busy = busy,
+                            playerGlobalReady = playerGlobalInfo.contains("installed", ignoreCase = true) ||
+                                playerGlobalInfo.contains("ready", ignoreCase = true),
+                            playerGlobalInfo = playerGlobalInfo,
+                            onSettings = { showSettings = true },
                             onBuild = ::buildProject,
                             onTree = { activeTabName = WorkspaceTab.TREE.name },
                         )
@@ -749,6 +875,13 @@ private fun FlashForgeApp() {
                         Text("• JPEXS FFDec 26.6.0 Java libraries\n• Direct execution on Android ART\n• One architecture-independent APK\n• App-private SWF and AS3 project storage", color = Color(0xFFD2DEEF), fontSize = 11.sp, lineHeight = 17.sp)
                         Text(if (engineReady) "Engine check: successful" else "Engine check: not ready", color = if (engineReady) Mint else Color(0xFFFFC07A), fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         Text("FFDec runs as Java code inside this Android app. No Debian rootfs, PRoot, separate JVM, or first-launch runtime extraction is used.", color = Muted, fontSize = 10.sp)
+                        Text("AS3 compiler library", color = Cyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Text("$playerGlobalInfo\nFFDec needs Adobe PlayerGlobal.swc for AS3 recompilation. Select a licensed PlayerGlobal SWC; FlashForge validates it and stores it privately on-device.", color = Color(0xFFD2DEEF), fontSize = 10.sp, lineHeight = 15.sp)
+                        OutlinedButton(
+                            onClick = { playerGlobalPicker.launch(arrayOf("application/octet-stream", "application/zip", "*/*")) },
+                            enabled = !busy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Install PlayerGlobal.swc", fontSize = 11.sp) }
                         Text("Diagnostics and crash reports", color = Cyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         Text(DiagnosticLogger.locationLabel(), color = Color(0xFFD2DEEF), fontSize = 11.sp)
                         Text("SWF loading records separate copy, validation, parsing, AS3 indexing and export stages. Long-running stages are logged every 20 seconds. Reports do not include SWF contents.", color = Muted, fontSize = 10.sp, lineHeight = 15.sp)
@@ -761,9 +894,12 @@ private fun FlashForgeApp() {
                             busy = true
                             try {
                                 status = withContext(Dispatchers.IO) { localEngine.ensureReady() }
+                                playerGlobalInfo = withContext(Dispatchers.IO) { localEngine.playerGlobalStatus() }
                                 engineReady = true
                                 restoreSavedProject()
                                 error = ""
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
                             } catch (t: Throwable) { reportFailure(t); engineReady = false }
                             finally { busy = false }
                         }
@@ -848,15 +984,32 @@ private fun FeatureCard(icon: androidx.compose.ui.graphics.vector.ImageVector, t
 }
 
 @Composable
-private fun TreePanel(root: TreeNode?, selectedPath: String, onOpen: (String) -> Unit) {
+private fun TreePanel(
+    root: TreeNode?,
+    selectedPath: String,
+    expandedPaths: Set<String>,
+    onToggle: (String) -> Unit,
+    onOpen: (String) -> Unit,
+    listState: LazyListState,
+) {
     Column(Modifier.fillMaxSize()) {
         SectionHeading("PROJECT EXPLORER", "AS3 source tree")
         if (root == null) {
             EmptyState("The project tree is not available")
         } else {
-            Surface(Modifier.fillMaxSize(), color = Panel, shape = RoundedCornerShape(18.dp), border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF24334D))) {
-                Column(Modifier.verticalScroll(rememberScrollState()).padding(10.dp)) {
-                    TreeNodeRow(root, 0, selectedPath, onOpen)
+            val rows = remember(root, expandedPaths) { visibleTreeRows(listOf(root), expandedPaths) }
+            Surface(
+                Modifier.fillMaxSize(), color = Panel, shape = RoundedCornerShape(18.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF24334D)),
+            ) {
+                LazyColumn(
+                    state = listState,
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
+                    items(rows, key = { it.node.path }) { row ->
+                        ProjectTreeRow(row, selectedPath, expandedPaths, onToggle, onOpen)
+                    }
                 }
             }
         }
@@ -864,29 +1017,41 @@ private fun TreePanel(root: TreeNode?, selectedPath: String, onOpen: (String) ->
 }
 
 @Composable
-private fun TreeNodeRow(node: TreeNode, depth: Int, selectedPath: String, onOpen: (String) -> Unit) {
-    var expanded by remember(node.path) { mutableStateOf(depth == 0) }
-    Column {
-        Row(
-            Modifier.fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
-                .background(if (selectedPath == node.path) Color(0xFF27375A) else Color.Transparent)
-                .clickable { if (node.isDirectory) expanded = !expanded else onOpen(node.path) }
-                .padding(start = (8 + depth * 16).dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                if (node.isDirectory) { if (expanded) Icons.Filled.FolderOpen else Icons.Filled.Folder } else Icons.Filled.InsertDriveFile,
-                null,
-                tint = if (node.isDirectory) Cyan else if (selectedPath == node.path) Violet else Muted,
-                modifier = Modifier.size(18.dp),
-            )
-            Spacer(Modifier.width(9.dp))
-            Text(node.name, modifier = Modifier.weight(1f), fontSize = 12.sp, color = if (selectedPath == node.path) Color.White else Color(0xFFD7E0F0), maxLines = 1)
-            if (!node.isDirectory) Text("${node.size / 1024} KB", color = Muted, fontSize = 9.sp)
-            else Text("${node.children.size}", color = Muted, fontSize = 10.sp)
+private fun ProjectTreeRow(
+    row: VisibleTreeRow,
+    selectedPath: String,
+    expandedPaths: Set<String>,
+    onToggle: (String) -> Unit,
+    onOpen: (String) -> Unit,
+) {
+    val node = row.node
+    val expanded = node.path in expandedPaths
+    Row(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(7.dp))
+            .background(if (selectedPath == node.path) Color(0xFF27375A) else Color.Transparent)
+            .clickable { if (node.isDirectory) onToggle(node.path) else onOpen(node.path) }
+            .padding(start = (7 + row.depth * 15).dp, end = 8.dp, top = 5.dp, bottom = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (node.isDirectory) {
+            Text(if (expanded) "▾" else "›", color = Cyan, fontSize = 13.sp,
+                modifier = Modifier.width(10.dp), fontWeight = FontWeight.Bold)
+        } else {
+            Spacer(Modifier.width(10.dp))
         }
-        if (node.isDirectory && expanded) node.children.forEach { TreeNodeRow(it, depth + 1, selectedPath, onOpen) }
+        Icon(
+            if (node.isDirectory) { if (expanded) Icons.Filled.FolderOpen else Icons.Filled.Folder } else Icons.Filled.InsertDriveFile,
+            null, tint = if (node.isDirectory) Cyan else if (selectedPath == node.path) Violet else Muted,
+            modifier = Modifier.size(16.dp),
+        )
+        Spacer(Modifier.width(7.dp))
+        Text(
+            node.name, modifier = Modifier.weight(1f), fontSize = 10.5.sp,
+            color = if (selectedPath == node.path) Color.White else Color(0xFFD7E0F0), maxLines = 1,
+        )
+        if (!node.isDirectory) Text("${node.size / 1024} KB", color = Muted, fontSize = 8.sp)
+        else Text("${node.children.size}", color = Muted, fontSize = 8.sp)
     }
 }
 
@@ -904,62 +1069,91 @@ private fun SearchPanel(
     onCaseSensitive: (Boolean) -> Unit,
     hits: List<SearchHit>,
     filesCount: Int,
-    matchesCount: Int,
+    expandedPaths: Set<String>,
+    onTogglePath: (String) -> Unit,
+    showTools: Boolean,
+    onToggleTools: () -> Unit,
     onSearch: () -> Unit,
     onReplace: () -> Unit,
     onOpen: (String) -> Unit,
+    listState: LazyListState,
 ) {
-    val visible = hits
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    val resultTree = remember(hits) { buildSearchTree(hits) }
+    val visibleRows = remember(resultTree, expandedPaths) { visibleSearchTreeRows(resultTree, expandedPaths) }
+    val visibleMatchCount = remember(hits) { hits.sumOf { it.count } }
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
         SectionHeading("CODE INTELLIGENCE", "Search across ActionScript")
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            OutlinedTextField(
-                value = query, onValueChange = onQuery, modifier = Modifier.weight(1f),
-                label = { Text("Find in all .as files") }, singleLine = true,
-                leadingIcon = { Icon(Icons.Filled.Search, null, tint = Cyan) },
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            CompactInput(
+                value = query, onValueChange = onQuery, placeholder = "Find in all .as files",
+                modifier = Modifier.weight(1f), leadingIcon = Icons.Filled.Search, height = 29.dp,
             )
-            Spacer(Modifier.width(8.dp))
-            Button(onClick = onSearch, enabled = query.isNotBlank(), shape = RoundedCornerShape(12.dp)) { Text("Search") }
+            Button(
+                onClick = onSearch, enabled = query.isNotBlank(),
+                modifier = Modifier.height(29.dp), shape = RoundedCornerShape(9.dp),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+            ) { Text("Search", fontSize = 10.sp) }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(checked = caseSensitive, onCheckedChange = onCaseSensitive)
-            Text("Case sensitive", color = Muted, fontSize = 11.sp)
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.height(23.dp)) {
+            CompactCaseToggle(caseSensitive, onClick = { onCaseSensitive(!caseSensitive) })
             Spacer(Modifier.weight(1f))
-            if (filesCount > 0) Text("$matchesCount original hits · $filesCount files", color = Cyan, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            if (filesCount > 0) Text("${hits.size} files · $visibleMatchCount matches", color = Cyan, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.width(6.dp))
+            Box(
+                Modifier.clip(RoundedCornerShape(7.dp)).background(Panel2)
+                    .clickable(onClick = onToggleTools).padding(horizontal = 8.dp, vertical = 4.dp),
+            ) { Text(if (showTools) "Hide tools" else "Filter / Replace", color = Violet, fontSize = 8.5.sp) }
         }
-        AnimatedVisibility(visible = filesCount > 0) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
+        AnimatedVisibility(visible = showTools && filesCount > 0) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CompactInput(
                         value = resultFilter, onValueChange = onResultFilter,
-                        modifier = Modifier.weight(1f), singleLine = true,
-                        label = { Text("Search inside matched files") },
-                        leadingIcon = { Icon(Icons.Filled.Tune, null, tint = Violet) },
+                        modifier = Modifier.weight(1f), placeholder = "Filter matched files",
+                        leadingIcon = Icons.Filled.Tune, height = 28.dp,
                     )
-                    Spacer(Modifier.width(8.dp))
-                    OutlinedButton(onClick = onFilterResults, enabled = resultFilter != appliedResultFilter || hits.isNotEmpty()) {
-                        Text("Filter")
-                    }
+                    OutlinedButton(
+                        onClick = onFilterResults, modifier = Modifier.height(28.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        enabled = resultFilter != appliedResultFilter || hits.isNotEmpty(),
+                    ) { Text("Filter", fontSize = 9.sp) }
                 }
-                Text("REPLACE IN VISIBLE RESULTS", color = Muted, fontSize = 9.sp, letterSpacing = 1.2.sp, fontWeight = FontWeight.Bold)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(value = replacement, onValueChange = onReplacement, modifier = Modifier.weight(1f), singleLine = true, label = { Text("Replace with") })
-                    Spacer(Modifier.width(8.dp))
-                    Button(onClick = onReplace, enabled = visible.isNotEmpty(), shape = RoundedCornerShape(12.dp), colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF9A5574))) {
-                        Text("Replace all", fontSize = 11.sp)
-                    }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CompactInput(
+                        value = replacement, onValueChange = onReplacement,
+                        modifier = Modifier.weight(1f), placeholder = "Replace term", height = 28.dp,
+                    )
+                    Button(
+                        onClick = onReplace, enabled = hits.isNotEmpty(), modifier = Modifier.height(28.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF9A5574)),
+                    ) { Text("Replace all", fontSize = 9.sp) }
                 }
-                Text("${visible.size} narrowed file(s) · Replace All uses the executed main search term in these files", color = Muted, fontSize = 10.sp)
             }
         }
         if (filesCount == 0) {
-            EmptyState("Search results will appear here", "Try a class name, method, string or API identifier.")
-        } else if (visible.isEmpty()) {
-            EmptyState("No result matches this filter", "Clear the secondary filter or change its query, then press Filter again.")
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                EmptyState("Search results will appear here", "Try a class name, method, string or API identifier.")
+            }
+        } else if (hits.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                EmptyState("No result matches this filter", "Clear the secondary filter or change its query, then press Filter.")
+            }
         } else {
-            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                visible.forEach { hit ->
-                    SearchResultCard(hit, onOpen)
+            Surface(
+                Modifier.weight(1f).fillMaxWidth(), color = Panel,
+                shape = RoundedCornerShape(14.dp),
+                border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF24334D)),
+            ) {
+                LazyColumn(
+                    state = listState,
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    items(visibleRows, key = { it.node.path }) { row ->
+                        SearchTreeItem(row, expandedPaths, onTogglePath, onOpen)
+                    }
                 }
             }
         }
@@ -967,28 +1161,60 @@ private fun SearchPanel(
 }
 
 @Composable
-private fun SearchResultCard(hit: SearchHit, onOpen: (String) -> Unit) {
-    Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp), border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF293752))) {
-        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.Code, null, tint = Cyan, modifier = Modifier.size(17.dp))
-                Spacer(Modifier.width(7.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(hit.name, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                    Text(hit.path, color = Muted, fontSize = 9.sp)
-                }
+private fun SearchTreeItem(
+    row: VisibleSearchTreeRow,
+    expandedPaths: Set<String>,
+    onToggle: (String) -> Unit,
+    onOpen: (String) -> Unit,
+) {
+    val node = row.node
+    val hit = node.hit
+    val expanded = node.path in expandedPaths
+    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        Row(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(7.dp))
+                .background(if (hit != null) Color(0xFF101D31) else Color.Transparent)
+                .clickable { if (node.isDirectory) onToggle(node.path) else hit?.let { onOpen(it.path) } }
+                .padding(start = (6 + row.depth * 14).dp, end = 7.dp, top = 5.dp, bottom = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (node.isDirectory) {
+                Text(if (expanded) "▾" else "›", color = Cyan, fontSize = 13.sp,
+                    modifier = Modifier.width(10.dp), fontWeight = FontWeight.Bold)
+            } else {
+                Spacer(Modifier.width(10.dp))
+            }
+            Icon(
+                if (node.isDirectory) { if (expanded) Icons.Filled.FolderOpen else Icons.Filled.Folder } else Icons.Filled.Code,
+                null, tint = if (node.isDirectory) Cyan else Violet, modifier = Modifier.size(15.dp),
+            )
+            Spacer(Modifier.width(7.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(0.dp)) {
+                Text(node.name, color = Color(0xFFE1E9F7), fontSize = 10.sp, maxLines = 1)
+                if (hit != null) Text(node.path, color = Muted, fontSize = 7.5.sp, maxLines = 1)
+            }
+            if (hit != null) {
                 Surface(color = Color(0xFF26365A), shape = CircleShape) {
-                    Text("${hit.count} matches", Modifier.padding(horizontal = 8.dp, vertical = 5.dp), color = Cyan, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                    Text("${hit.count}", Modifier.padding(horizontal = 6.dp, vertical = 2.dp), color = Cyan, fontSize = 8.sp, fontWeight = FontWeight.Bold)
                 }
+                Spacer(Modifier.width(5.dp))
+                Text("Open", color = Mint, fontSize = 8.sp)
+            } else Text("${node.children.size}", color = Muted, fontSize = 8.sp)
+        }
+        val preview = hit?.previews?.firstOrNull()
+        if (hit != null && preview != null) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = (27 + row.depth * 14).dp, end = 6.dp)
+                    .clip(RoundedCornerShape(5.dp)).background(Color(0xFF091222))
+                    .clickable { onOpen(hit.path) }.padding(horizontal = 6.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("${preview.line}", color = Violet, fontSize = 7.5.sp, fontFamily = FontFamily.Monospace)
+                Spacer(Modifier.width(6.dp))
+                Text(preview.text.substringAfter(": ").replace('\n', ' '), color = Color(0xFFD2DEEF), fontSize = 8.sp,
+                    lineHeight = 11.sp, maxLines = 1, fontFamily = FontFamily.Monospace)
             }
-            hit.previews.forEach { preview ->
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp)).background(Color(0xFF091222)).padding(8.dp)) {
-                    Text("${preview.line}", color = Violet, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
-                    Spacer(Modifier.width(10.dp))
-                    Text(preview.text, color = Color(0xFFD2DEEF), fontSize = 10.sp, lineHeight = 15.sp, fontFamily = FontFamily.Monospace)
-                }
-            }
-            TextButton(onClick = { onOpen(hit.path) }, modifier = Modifier.align(Alignment.End)) { Text("Open in editor →", fontSize = 11.sp) }
         }
     }
 }
@@ -1002,14 +1228,15 @@ private fun EditorPanel(
     onFindQuery: (String) -> Unit,
     onContent: (String) -> Unit,
     onSave: () -> Unit,
+    returnLabel: String,
+    onReturn: () -> Unit,
 ) {
     var editorValue by remember(path) { mutableStateOf(TextFieldValue(content)) }
-    var replacement by remember(path) { mutableStateOf("") }
-    var editorCaseSensitive by remember(path) { mutableStateOf(false) }
+    var replacement by rememberSaveable(path) { mutableStateOf("") }
+    var editorCaseSensitive by rememberSaveable(path) { mutableStateOf(false) }
+    var showReplaceTools by rememberSaveable(path) { mutableStateOf(false) }
     var activeMatchIndex by remember(path) { mutableStateOf(0) }
 
-    // Keep the local selection-aware TextFieldValue in sync with changes made outside
-    // this editor (for example, global Replace All refreshing the open source file).
     LaunchedEffect(path, content) {
         if (editorValue.text != content) {
             editorValue = TextFieldValue(content)
@@ -1028,162 +1255,323 @@ private fun EditorPanel(
         if (matches.isEmpty()) return
         val normalized = ((index % matches.size) + matches.size) % matches.size
         activeMatchIndex = normalized
-        val range = matches[normalized]
-        editorValue = editorValue.copy(selection = range)
+        editorValue = editorValue.copy(selection = matches[normalized])
     }
 
     fun replaceCurrent() {
         val range = currentMatch ?: return
-        val updated = As3TextOps.replaceOne(
-            content,
-            As3TextMatch(range.start, range.end),
-            replacement,
-        )
-        editorValue = TextFieldValue(
-            updated,
-            selection = TextRange((range.start + replacement.length).coerceAtMost(updated.length)),
-        )
+        val updated = As3TextOps.replaceOne(content, As3TextMatch(range.start, range.end), replacement)
+        val cursor = (range.start + replacement.length).coerceAtMost(updated.length)
+        editorValue = TextFieldValue(updated, selection = TextRange(cursor))
         onContent(updated)
-        activeMatchIndex = safeMatchIndex.coerceAtMost((matches.size - 2).coerceAtLeast(0))
+        activeMatchIndex = 0
     }
 
     fun replaceAllInFile() {
         if (matches.isEmpty()) return
-        val updated = As3TextOps.replaceAll(
-            content,
-            matches.map { As3TextMatch(it.start, it.end) },
-            replacement,
-        )
+        val updated = As3TextOps.replaceAll(content, matches.map { As3TextMatch(it.start, it.end) }, replacement)
         editorValue = TextFieldValue(updated)
         activeMatchIndex = 0
         onContent(updated)
     }
 
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-        SectionHeading(
-            "SOURCE EDITOR",
-            "${path.substringAfterLast('/').ifBlank { "No file selected" }}${if (dirty) "  •  unsaved" else ""}",
-        )
-        if (path.isBlank()) {
-            EmptyState("Choose a class from the Tree or Search tab")
-        } else {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(path, Modifier.weight(1f), color = Muted, fontSize = 10.sp, maxLines = 1)
-                Button(onClick = onSave, enabled = dirty, shape = RoundedCornerShape(11.dp)) {
-                    Icon(Icons.Filled.Save, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Save", fontSize = 11.sp)
-                }
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            Modifier.fillMaxWidth().height(30.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(path.substringAfterLast('/').ifBlank { "No file selected" } + if (dirty) "  •" else "",
+                Modifier.weight(1f), color = if (dirty) Color(0xFFFFC66D) else Color(0xFFE1E9F7),
+                fontSize = 10.sp, maxLines = 1)
+            CompactToolbarButton("← $returnLabel", onClick = onReturn)
+            Button(onClick = onSave, enabled = dirty, modifier = Modifier.height(28.dp),
+                shape = RoundedCornerShape(8.dp),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                Icon(Icons.Filled.Save, null, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Save", fontSize = 9.sp)
             }
-
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                OutlinedTextField(
+        }
+        if (path.isBlank()) {
+            EmptyState("Choose an AS3 class from Tree or Search")
+        } else {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                CompactInput(
                     value = findQuery,
                     onValueChange = { onFindQuery(it); activeMatchIndex = 0 },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true,
-                    label = { Text("Find in this file") },
-                    leadingIcon = { Icon(Icons.Filled.Search, null, tint = Cyan) },
+                    modifier = Modifier.weight(1f), placeholder = "Find in code",
+                    leadingIcon = Icons.Filled.Search, height = 28.dp,
                 )
-                FilterChip(
-                    selected = editorCaseSensitive,
-                    onClick = { editorCaseSensitive = !editorCaseSensitive; activeMatchIndex = 0 },
-                    label = { Text("Aa", fontSize = 10.sp) },
-                )
-                Surface(color = Color(0xFF17243A), shape = RoundedCornerShape(10.dp)) {
-                    Text(
-                        if (matches.isEmpty()) "0 / 0" else "${safeMatchIndex + 1} / ${matches.size}",
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 14.dp),
-                        color = Mint,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                    )
+                CompactEditorArrow("‹", enabled = matches.isNotEmpty()) { selectMatch(safeMatchIndex - 1) }
+                CompactEditorArrow("›", enabled = matches.isNotEmpty()) { selectMatch(safeMatchIndex + 1) }
+                Text(if (matches.isEmpty()) "0" else "${safeMatchIndex + 1}/${matches.size}",
+                    color = Mint, fontFamily = FontFamily.Monospace, fontSize = 8.sp)
+                CompactToolbarButton(if (showReplaceTools) "Hide" else "Replace", onClick = { showReplaceTools = !showReplaceTools })
+                CompactToolbarButton(if (editorCaseSensitive) "Aa*" else "Aa", onClick = { editorCaseSensitive = !editorCaseSensitive; activeMatchIndex = 0 })
+            }
+            AnimatedVisibility(visible = showReplaceTools) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    CompactInput(value = replacement, onValueChange = { replacement = it },
+                        modifier = Modifier.weight(1f), placeholder = "Replace with", height = 28.dp)
+                    OutlinedButton(onClick = ::replaceCurrent, enabled = currentMatch != null,
+                        modifier = Modifier.height(28.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 7.dp, vertical = 0.dp)) {
+                        Text("One", fontSize = 9.sp)
+                    }
+                    Button(onClick = ::replaceAllInFile, enabled = matches.isNotEmpty(),
+                        modifier = Modifier.height(28.dp), shape = RoundedCornerShape(8.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 7.dp, vertical = 0.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7657A8))) {
+                        Text("All", fontSize = 9.sp)
+                    }
                 }
             }
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { selectMatch(safeMatchIndex - 1) }, enabled = matches.isNotEmpty()) {
-                    Text("Previous")
-                }
-                TextButton(onClick = { selectMatch(safeMatchIndex + 1) }, enabled = matches.isNotEmpty()) {
-                    Text("Next")
-                }
+            Row(
+                Modifier.fillMaxWidth().height(14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("AS3", color = Cyan, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                SyntaxLegendDot(Color(0xFFD7AEFF), "keyword")
+                SyntaxLegendDot(Color(0xFF75E6F3), "type")
+                SyntaxLegendDot(Color(0xFFC8F28B), "string")
+                SyntaxLegendDot(Color(0xFF86A2BC), "comment")
                 Spacer(Modifier.weight(1f))
-                Text(
-                    if (currentMatch == null) "No match" else "Offset ${currentMatch.start}",
-                    color = Muted,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
+                Text("${content.lines().size} lines · UTF-8", color = Muted, fontSize = 8.sp)
             }
-
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                OutlinedTextField(
-                    value = replacement,
-                    onValueChange = { replacement = it },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true,
-                    label = { Text("Replace with") },
-                )
-                OutlinedButton(
-                    onClick = ::replaceCurrent,
-                    enabled = currentMatch != null,
-                    shape = RoundedCornerShape(10.dp),
-                ) { Text("Replace") }
-                Button(
-                    onClick = ::replaceAllInFile,
-                    enabled = matches.isNotEmpty(),
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF7657A8)),
-                ) { Text("All") }
-            }
-
             Surface(
-                Modifier.weight(1f).fillMaxWidth(),
-                color = Color(0xFF070F1D),
-                shape = RoundedCornerShape(16.dp),
+                Modifier.weight(1f).fillMaxWidth(), color = Color(0xFF070F1D),
+                shape = RoundedCornerShape(13.dp),
                 border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF2D3A54)),
             ) {
                 BasicTextField(
                     value = editorValue,
-                    onValueChange = { value ->
-                        editorValue = value
-                        onContent(value.text)
-                    },
-                    modifier = Modifier.fillMaxSize().padding(14.dp),
+                    onValueChange = { value -> editorValue = value; onContent(value.text) },
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 8.dp),
                     textStyle = TextStyle(
-                        color = Color(0xFFD8E4F6),
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        lineHeight = 18.sp,
+                        color = Color(0xFFD8E4F6), fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp, lineHeight = 16.sp,
                     ),
                     cursorBrush = Brush.verticalGradient(listOf(Cyan, Violet)),
+                    visualTransformation = remember { As3SyntaxVisualTransformation() },
                     decorationBox = { inner ->
                         Box {
-                            if (editorValue.text.isEmpty()) {
-                                Text(
-                                    "// Select an AS3 source file…",
-                                    color = Muted,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 12.sp,
-                                )
-                            }
+                            if (editorValue.text.isEmpty()) Text(
+                                "// Select an AS3 source file…", color = Muted,
+                                fontFamily = FontFamily.Monospace, fontSize = 11.sp,
+                            )
                             inner()
                         }
                     },
                 )
             }
-            Text(
-                "UTF-8 · AS3 source · Find next/previous selects the match · Replace acts only in this file · Save before rebuilding",
-                color = Muted,
-                fontSize = 9.sp,
+        }
+    }
+}
+
+
+@Composable
+private fun CompactCaseToggle(checked: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.height(22.dp).clip(RoundedCornerShape(7.dp))
+            .background(if (checked) Color(0xFF3B315F) else Panel2)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 7.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text("Aa case", color = if (checked) Color(0xFFD7AEFF) else Muted, fontSize = 8.sp,
+            fontWeight = if (checked) FontWeight.Bold else FontWeight.Normal)
+    }
+}
+
+@Composable
+private fun CompactToolbarButton(label: String, onClick: () -> Unit) {
+    Box(
+        Modifier.height(27.dp).clip(RoundedCornerShape(7.dp))
+            .background(Panel2).clickable(onClick = onClick)
+            .padding(horizontal = 7.dp),
+        contentAlignment = Alignment.Center,
+    ) { Text(label, color = Cyan, fontSize = 8.sp, fontWeight = FontWeight.SemiBold) }
+}
+
+@Composable
+private fun SyntaxLegendDot(color: Color, label: String) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+        Box(Modifier.size(5.dp).clip(CircleShape).background(color))
+        Text(label, color = Muted, fontSize = 7.sp)
+    }
+}
+
+@Composable
+private fun CompactEditorArrow(label: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.size(28.dp).clip(RoundedCornerShape(7.dp))
+            .background(if (enabled) Panel2 else Panel)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) { Text(label, color = if (enabled) Cyan else Muted, fontSize = 16.sp, fontWeight = FontWeight.Bold) }
+}
+
+@Composable
+private fun CompactInput(
+    value: String,
+    onValueChange: (String) -> Unit,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+    leadingIcon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    height: androidx.compose.ui.unit.Dp = 30.dp,
+) {
+    Row(
+        modifier.height(height)
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF101A2C))
+            .border(1.dp, Color(0xFF2D3A54), RoundedCornerShape(10.dp))
+            .padding(horizontal = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (leadingIcon != null) Icon(leadingIcon, null, tint = Cyan, modifier = Modifier.size(15.dp))
+        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+            if (value.isEmpty()) Text(placeholder, color = Muted, fontSize = 10.sp, maxLines = 1)
+            BasicTextField(
+                value = value, onValueChange = onValueChange, singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                textStyle = TextStyle(color = Color(0xFFE5ECF8), fontSize = 10.sp, fontFamily = FontFamily.Default),
+                cursorBrush = Brush.verticalGradient(listOf(Cyan, Violet)),
             )
         }
     }
 }
 
+/** AS3-aware lexer for editor spans. It preserves a strict 1:1 offset mapping. */
+private class As3SyntaxVisualTransformation : VisualTransformation {
+    private val keywords = setOf(
+        "package", "import", "class", "interface", "extends", "implements", "function", "var", "const",
+        "public", "private", "protected", "internal", "static", "override", "final", "dynamic", "native",
+        "get", "set", "return", "if", "else", "switch", "case", "default", "for", "each", "while",
+        "do", "break", "continue", "try", "catch", "finally", "throw", "new", "delete", "typeof", "is",
+        "as", "in", "instanceof", "include", "use", "namespace", "with", "super", "this", "void",
+        "arguments", "rest", "param", "prototype", "override", "CONFIG",
+    )
+    private val types = setOf(
+        "String", "Boolean", "int", "uint", "Number", "Object", "Array", "Vector", "XML", "XMLList",
+        "Date", "Class", "RegExp", "Function", "ByteArray", "Error", "Namespace", "QName", "Dictionary",
+        "MovieClip", "Sprite", "DisplayObject", "Event", "MouseEvent", "KeyboardEvent",
+    )
+    private val constants = setOf("true", "false", "null", "undefined", "NaN", "Infinity")
+    private val metadata = setOf(
+        "Bindable", "Embed", "Event", "DefaultProperty", "ArrayElementType", "RemoteClass", "Transient",
+        "Inspectable", "SkinPart", "PostConstruct", "PreDestroy", "Inject", "Resource", "SWF",
+    )
+
+    override fun filter(text: AnnotatedString): TransformedText {
+        val source = text.text
+        val result = buildAnnotatedString {
+            var i = 0
+            var inMetadata = false
+            var expectedIdentifier = ""
+
+            fun appendStyled(end: Int, color: Color, bold: Boolean = false) {
+                if (end <= i) return
+                pushStyle(SpanStyle(color = color, fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal))
+                append(source.substring(i, end))
+                pop()
+                i = end
+            }
+            fun isIdentifierStart(c: Char) = c == '_' || c == '$' || c.isLetter()
+            fun isIdentifierPart(c: Char) = isIdentifierStart(c) || c.isDigit()
+            fun startsMetadataAnnotation(offset: Int): Boolean {
+                var cursor = offset + 1
+                while (cursor < source.length && source[cursor].isWhitespace()) cursor++
+                if (cursor >= source.length || !isIdentifierStart(source[cursor])) return false
+                val start = cursor++
+                while (cursor < source.length && isIdentifierPart(source[cursor])) cursor++
+                return source.substring(start, cursor) in metadata
+            }
+
+            while (i < source.length) {
+                val start = i
+                val c = source[i]
+                if (c == '/' && source.getOrNull(i + 1) == '/') {
+                    var end = i + 2
+                    while (end < source.length && source[end] != '\n') end++
+                    appendStyled(end, Color(0xFF86A2BC))
+                } else if (c == '/' && source.getOrNull(i + 1) == '*') {
+                    var end = i + 2
+                    while (end + 1 < source.length && !(source[end] == '*' && source[end + 1] == '/')) end++
+                    end = if (end + 1 < source.length) end + 2 else source.length
+                    appendStyled(end, Color(0xFF86A2BC))
+                } else if (c == '\'' || c == '"') {
+                    val quote = c
+                    var end = i + 1
+                    var escaped = false
+                    while (end < source.length) {
+                        val current = source[end++]
+                        if (escaped) escaped = false
+                        else if (current == '\\') escaped = true
+                        else if (current == quote) break
+                    }
+                    appendStyled(end, Color(0xFFC8F28B))
+                } else if (c.isDigit()) {
+                    var end = i + 1
+                    while (end < source.length) {
+                        val current = source[end]
+                        if (current.isLetterOrDigit() || current == '.' || current == '_') end++ else break
+                    }
+                    appendStyled(end, Color(0xFFFFC66D))
+                } else if (isIdentifierStart(c)) {
+                    var end = i + 1
+                    while (end < source.length && isIdentifierPart(source[end])) end++
+                    val token = source.substring(i, end)
+                    var lookahead = end
+                    while (lookahead < source.length && source[lookahead].isWhitespace()) lookahead++
+                    val next = source.getOrNull(lookahead)
+                    val color = when {
+                        inMetadata || token in metadata -> Color(0xFFFFD27A)
+                        expectedIdentifier == "type" -> Color(0xFF75E6F3)
+                        expectedIdentifier == "function" -> Color(0xFF8CCBFF)
+                        token in keywords -> Color(0xFFD7AEFF)
+                        token in types -> Color(0xFF75E6F3)
+                        token in constants -> Color(0xFFFF9BC9)
+                        next == '(' -> Color(0xFF8CCBFF)
+                        else -> Color(0xFFDDE8F7)
+                    }
+                    appendStyled(end, color, token in keywords || expectedIdentifier.isNotBlank())
+                    expectedIdentifier = when (token) {
+                        "class", "interface", "extends", "implements", "new", "is", "as", "catch" -> "type"
+                        "function" -> "function"
+                        else -> ""
+                    }
+                } else {
+                    append(source[start])
+                    i++
+                    when (c) {
+                        '[' -> inMetadata = startsMetadataAnnotation(start)
+                        ']' -> inMetadata = false
+                        ':' -> expectedIdentifier = "type"
+                        else -> if (!c.isWhitespace()) {
+                            if (c != '<' && c != ',' && c != '.') expectedIdentifier = ""
+                        }
+                    }
+                }
+            }
+        }
+        return TransformedText(result, OffsetMapping.Identity)
+    }
+}
+
 @Composable
-private fun BuildPanel(projectName: String, dirty: Boolean, busy: Boolean, onBuild: () -> Unit, onTree: () -> Unit) {
+private fun BuildPanel(
+    projectName: String,
+    dirty: Boolean,
+    busy: Boolean,
+    playerGlobalReady: Boolean,
+    playerGlobalInfo: String,
+    onSettings: () -> Unit,
+    onBuild: () -> Unit,
+    onTree: () -> Unit,
+) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         SectionHeading("COMPILE PIPELINE", "Rebuild your modified SWF")
         Box(
@@ -1217,9 +1605,21 @@ private fun BuildPanel(projectName: String, dirty: Boolean, busy: Boolean, onBui
                 Text("Save your open AS3 source before building.", Modifier.padding(12.dp), color = Color(0xFFFFD59A), fontSize = 11.sp)
             }
         }
+        if (!playerGlobalReady) {
+            Surface(color = Color(0xFF3D2D1D), shape = RoundedCornerShape(12.dp)) {
+                Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Text("AS3 compiler library required", color = Color(0xFFFFD59A), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    Text(playerGlobalInfo, color = Color(0xFFFFDAB0), fontSize = 9.sp, lineHeight = 13.sp)
+                    OutlinedButton(onClick = onSettings, modifier = Modifier.height(30.dp),
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 9.dp, vertical = 0.dp)) {
+                        Text("Open Engine Settings", fontSize = 9.sp)
+                    }
+                }
+            }
+        }
         Button(
             onClick = onBuild,
-            enabled = !busy && !dirty && projectName.isNotBlank(),
+            enabled = !busy && !dirty && projectName.isNotBlank() && playerGlobalReady,
             modifier = Modifier.fillMaxWidth().height(54.dp),
             shape = RoundedCornerShape(16.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Mint, contentColor = Ink),

@@ -8,14 +8,24 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.io.StringWriter
+import java.io.PrintWriter
 import java.lang.reflect.Constructor
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.lang.reflect.Proxy
 import java.security.MessageDigest
 import java.util.Properties
+import java.util.logging.Logger
+import java.util.logging.LogRecord
+import java.util.logging.Level
+import java.util.logging.Handler
+import java.util.Collections
 import java.util.UUID
+import java.util.zip.ZipFile
 import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.withLock
 
 /**
@@ -73,6 +83,8 @@ class LocalFfdecEngine(private val context: Context) {
     /** Verify that the embedded FFDec classes and the APIs needed by FlashForge are present. */
     fun ensureReady(): String = lock.withLock {
         try {
+            Class.forName(ANDROID_CLASS_COMPAT_CLASS)
+            val playerGlobalStatus = configurePlayerGlobal()
             val swfClass = Class.forName(SWF_CLASS)
             swfClass.getConstructor(InputStream::class.java, Boolean::class.javaPrimitiveType)
             Class.forName(SCRIPT_PACK_CLASS)
@@ -86,15 +98,142 @@ class LocalFfdecEngine(private val context: Context) {
             check(importer != null) {
                 "FFDec AS3 importer class is missing. The merged ffdec-all.jar is incomplete."
             }
-            check(createAs3Replacer() != null) {
-                "FFDec AS3 replacer factory is unavailable. Editing may work, but importing AS3 is not ready."
-            }
+            // Viewing and exporting do not require PlayerGlobal. It is checked only
+            // when the user actually requests an AS3 rebuild.
             ready = true
             val cleanupNote = cleanupLegacyLinuxRuntime()
-            "FFDec $FFDEC_VERSION · embedded Java backend · Android ART · no rootfs$cleanupNote"
+            "FFDec $FFDEC_VERSION · embedded Java backend · Android ART · no rootfs · $playerGlobalStatus$cleanupNote"
         } catch (failure: Throwable) {
             ready = false
             throw EngineException("Embedded FFDec initialization failed: ${rootCause(failure).message ?: rootCause(failure).javaClass.simpleName}")
+        }
+    }
+
+    /** Current local compiler-library status without exposing the private file path. */
+    fun playerGlobalStatus(): String = lock.withLock {
+        val file = playerGlobalFile()
+        if (!file.isFile) {
+            "PlayerGlobal.swc is not installed · SWF viewing/search work; AS3 rebuild requires this library"
+        } else {
+            try {
+                validatePlayerGlobalSwc(file)
+                setPlayerGlobalConfiguration(file)
+                "PlayerGlobal installed · ${file.length() / 1024} KB · offline AS3 rebuild enabled"
+            } catch (failure: Throwable) {
+                "PlayerGlobal is invalid · ${rootCause(failure).message ?: "replace the SWC in Engine Settings"}"
+            }
+        }
+    }
+
+    /** Import a user-provided Adobe PlayerGlobal SWC into app-private storage. */
+    fun installPlayerGlobal(uri: Uri): String = lock.withLock {
+        val target = playerGlobalFile()
+        val directory = target.parentFile ?: throw EngineException("Invalid PlayerGlobal storage directory")
+        if (!directory.exists() && !directory.mkdirs()) {
+            throw EngineException("Could not create the private FFDec flashlib directory")
+        }
+        val staged = File(directory, ".playerglobal-${UUID.randomUUID()}.tmp")
+        try {
+            val input = context.contentResolver.openInputStream(uri)
+                ?: throw EngineException("Android could not open the selected PlayerGlobal SWC")
+            var copied = 0L
+            input.use { source ->
+                FileOutputStream(staged).use { output ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val read = source.read(buffer)
+                        if (read < 0) break
+                        copied += read
+                        if (copied > MAX_PLAYERGLOBAL_BYTES) {
+                            throw EngineException("PlayerGlobal SWC exceeds the ${MAX_PLAYERGLOBAL_BYTES / MIB} MiB safety limit")
+                        }
+                        output.write(buffer, 0, read)
+                    }
+                    output.fd.sync()
+                }
+            }
+            validatePlayerGlobalSwc(staged)
+            atomicMove(staged, target)
+            setPlayerGlobalConfiguration(target)
+            DiagnosticLogger.info("PLAYERGLOBAL_INSTALLED", "bytes=${target.length()} filename=${target.name}")
+            "PlayerGlobal installed · ${target.length() / 1024} KB · offline AS3 rebuild enabled"
+        } finally {
+            staged.delete()
+        }
+    }
+
+    private fun playerGlobalFile(): File = File(File(filesRoot, "flashlib"), "playerglobal.swc")
+
+    private fun validatePlayerGlobalSwc(file: File) {
+        if (!file.isFile || file.length() < 128L || file.length() > MAX_PLAYERGLOBAL_BYTES) {
+            throw EngineException("The selected file is not a valid PlayerGlobal SWC")
+        }
+        val valid = try {
+            ZipFile(file).use { zip -> zip.getEntry("library.swf") != null && zip.getEntry("catalog.xml") != null }
+        } catch (_: Throwable) {
+            false
+        }
+        if (!valid) throw EngineException("Invalid PlayerGlobal SWC: expected library.swf and catalog.xml in the archive")
+    }
+
+    /**
+     * Configure FFDec's own ConfigurationItem so FFDecAs3ScriptReplacer.isAvailable()
+     * and ActionScript3Parser use the same validated, app-private SWC.
+     */
+    private fun setPlayerGlobalConfiguration(file: File) {
+        val configuration = Class.forName(CONFIGURATION_CLASS)
+        val field = configuration.getField("playerLibLocation")
+        val item = field.get(null) ?: throw EngineException("FFDec PlayerGlobal configuration item is unavailable")
+        val setter = item.javaClass.methods.firstOrNull {
+            it.name == "set" && it.parameterCount == 1 && it.parameterTypes[0] == String::class.java
+        } ?: throw EngineException("FFDec PlayerGlobal configuration setter is unavailable")
+        setter.isAccessible = true
+        setter.invoke(item, file.canonicalPath)
+        val resolved = configuration.getMethod("getPlayerSWC").invoke(null) as? File
+        if (resolved?.canonicalFile != file.canonicalFile) {
+            throw EngineException("FFDec did not accept the installed PlayerGlobal SWC configuration")
+        }
+    }
+
+    private fun configurePlayerGlobal(): String {
+        val target = playerGlobalFile()
+        if (!target.isFile) {
+            val bundledAssetNames = listOf(
+                "ffdec/flashlib/playerglobal32_0.swc",
+                "ffdec/playerglobal32_0.swc",
+            )
+            for (assetName in bundledAssetNames) {
+                val asset = runCatching { context.assets.open(assetName) }.getOrNull() ?: continue
+                val directory = target.parentFile!!
+                if (!directory.exists() && !directory.mkdirs()) break
+                val staged = File(directory, ".playerglobal-bundled-${UUID.randomUUID()}.tmp")
+                try {
+                    asset.use { input ->
+                        FileOutputStream(staged).use { output ->
+                            input.copyTo(output, 64 * 1024)
+                            output.fd.sync()
+                        }
+                    }
+                    validatePlayerGlobalSwc(staged)
+                    atomicMove(staged, target)
+                    break
+                } finally {
+                    staged.delete()
+                }
+            }
+        }
+        if (!target.isFile) {
+            DiagnosticLogger.warn("PLAYERGLOBAL_MISSING", "PlayerGlobal.swc is not installed; AS3 rebuild is disabled until the user imports a licensed SWC")
+            return "PlayerGlobal missing · install PlayerGlobal.swc in Engine Settings to rebuild AS3"
+        }
+        return try {
+            validatePlayerGlobalSwc(target)
+            setPlayerGlobalConfiguration(target)
+            "PlayerGlobal ready · ${target.length() / 1024} KB"
+        } catch (failure: Throwable) {
+            val reason = rootCause(failure).message ?: rootCause(failure).javaClass.simpleName
+            DiagnosticLogger.warn("PLAYERGLOBAL_INVALID", reason)
+            "PlayerGlobal invalid · replace the SWC in Engine Settings ($reason)"
         }
     }
 
@@ -491,26 +630,30 @@ class LocalFfdecEngine(private val context: Context) {
                 val packs = as3Packs(swf)
                 if (packs.isEmpty()) throw EngineException("The original SWF no longer contains AS3 packages")
 
-                val importReport = importScripts(swf, packs, exportRoot)
+                val importReport = importScripts(swf, packs, exportRoot, changedPaths)
+                // ImportScripts must report at least one changed script; a successful method
+                // invocation with a zero count is not an applied import.
+                check(Regex("returned=(\\d+)").find(importReport)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let { it > 0 } == true) {
+                    "FFDec importer did not confirm any imported scripts: $importReport"
+                }
+                // The FFDec importer marks script/ABC structures, but container modified flags
+                // are propagated explicitly before writing.
                 // The proven FFDec integration explicitly marks each owning ABC tag and
                 // the SWF itself modified after AS3 import. Some importer paths update
                 // code structures without propagating the modified flag to the container.
                 val modifiedReport = markSwfModified(swf)
+                DiagnosticLogger.info("SWF_MODIFIED_FLAGS", modifiedReport)
                 writeSwf(swf, temp)
                 validateSwf(temp)
-                if (sha256(source) == sha256(temp)) {
-                    throw EngineException(
-                        "FFDec importer returned without changing the SWF bytes. " +
-                            "The modified scripts were not applied.\n$importReport\n$modifiedReport"
-                    )
-                }
-
-                // Parsing the generated output catches truncated or structurally unreadable SWFs.
+                // Reparse the output once and re-export only changed ScriptPacks. Comparing
+                // lexical tokens proves that FFDec actually compiled the edited source into
+                // the generated ABC; a non-identical SWF hash alone is not sufficient.
                 val rebuiltSwf = loadSwf(temp)
                 val rebuiltPacks = as3Packs(rebuiltSwf)
                 if (rebuiltPacks.isEmpty()) {
                     throw EngineException("The rebuilt SWF is readable, but its AS3 packages are missing")
                 }
+                verifyImportedScripts(rebuiltSwf, rebuiltPacks, project, changedPaths)
             }
 
             validateSwf(temp)
@@ -724,8 +867,20 @@ class LocalFfdecEngine(private val context: Context) {
                         "class=$global/${session.classes.size} name=${entry.fullName} usedHeapBytes=${runtime.totalMemory() - runtime.freeMemory()} maxHeapBytes=$maxHeap",
                     )
                 } else {
-                    exportFailure = "${failure.javaClass.simpleName}: ${cause.message}"
+                    exportFailure = "${cause.javaClass.simpleName}: ${cause.message}"
+                    DiagnosticLogger.exception(
+                        "SWF_EXPORT_CLASS_EXCEPTION",
+                        cause,
+                        "class=$global/${session.classes.size} name=${entry.fullName} maxHeapBytes=$maxHeap",
+                    )
                 }
+            }
+
+            if (exportFailure.isNotBlank() && !classOom) {
+                DiagnosticLogger.warn(
+                    "SWF_EXPORT_CLASS_FAILED",
+                    "class=$global/${session.classes.size} name=${entry.fullName} reason=${exportFailure.take(700)}",
+                )
             }
 
             val outputTarget = target ?: classScriptFile(scriptsRoot, entry)
@@ -920,86 +1075,315 @@ class LocalFfdecEngine(private val context: Context) {
             ?: throw EngineException("FFDec ScriptExportMode.AS is unavailable")
     }
 
-    private fun importScripts(swf: Any, packs: List<Any>, exportRoot: File): String {
+    /**
+     * Import only ScriptPacks whose exported source hash changed. FFDec's official
+     * importer accepts a scripts-directory root and a subset of ScriptPacks; this
+     * avoids recompiling hundreds of untouched classes and makes per-file errors visible.
+     */
+    private fun importScripts(
+        swf: Any,
+        packs: List<Any>,
+        exportRoot: File,
+        changedPaths: List<String>,
+    ): String {
         val replacer = createAs3Replacer()
             ?: throw EngineException("FFDec AS3 replacer could not be created")
-        val swfs = listOf(swf)
-        val scriptsDir = File(exportRoot, "scripts")
-        val importerNames = IMPORTER_CLASSES
-        val attempts = mutableListOf<String>()
+        val root = exportRoot.canonicalFile
+        val scriptsDir = File(root, "scripts").canonicalFile
+        if (!scriptsDir.isDirectory || !scriptsDir.toPath().startsWith(root.toPath())) {
+            throw EngineException("AS3 source directory is missing or unsafe: ${scriptsDir.absolutePath}")
+        }
+        if (changedPaths.isEmpty()) throw EngineException("There are no changed AS3 source files to import")
 
-        for (className in importerNames) {
-            val importerClass = runCatching { Class.forName(className) }.getOrNull() ?: continue
-            val instance = instantiateWithDefaults(importerClass)
-            if (instance == null && importerClass.methods.none { it.name == "importScripts" && Modifier.isStatic(it.modifiers) }) {
-                attempts += "$className: no usable constructor"
+        val settings = createScriptExportSettings(
+            Class.forName(SCRIPT_EXPORT_SETTINGS_CLASS),
+            scriptExportMode(),
+        )
+        val wanted = changedPaths.map { it.replace('\\', '/') }.toSet()
+        val selected = ArrayList<Any>(wanted.size)
+        val matched = linkedSetOf<String>()
+        val pathErrors = mutableListOf<String>()
+        for (pack in packs) {
+            val result = invokeCompatible(
+                pack.javaClass, pack, "getExportFile", listOf(scriptsDir.absolutePath, settings),
+            )
+            val exportedFile = result.value as? File
+            if (!result.invoked || exportedFile == null) {
+                pathErrors += "${pack.javaClass.simpleName}: ${result.failure}"
                 continue
             }
-
-            val pools = listOf(
-                listOf(replacer, exportRoot.absolutePath, packs, swfs, swf, scriptsDir.absolutePath, scriptsDir),
-                listOf(replacer, exportRoot, packs, swfs, swf, scriptsDir.absolutePath, scriptsDir),
-                listOf(replacer, scriptsDir.absolutePath, packs, swfs, swf, exportRoot.absolutePath, exportRoot),
-                listOf(replacer, scriptsDir, packs, swfs, swf, exportRoot.absolutePath, exportRoot),
-                listOf(replacer, exportRoot.absolutePath, swfs, packs, swf, scriptsDir.absolutePath, scriptsDir),
-                listOf(replacer, exportRoot, swfs, packs, swf, scriptsDir.absolutePath, scriptsDir),
-            )
-            for (pool in pools) {
-                val result = invokeCompatible(importerClass, instance, "importScripts", pool)
-                if (result.invoked) {
-                    return "AS3 importer: $className.${result.signature}"
+            val canonical = exportedFile.canonicalFile
+            if (!canonical.toPath().startsWith(scriptsDir.toPath())) {
+                throw EngineException("FFDec generated an unsafe import path: ${canonical.absolutePath}")
+            }
+            val relative = canonical.relativeTo(root).invariantSeparatorsPath
+            if (relative in wanted) {
+                if (!canonical.isFile) {
+                    throw EngineException("Changed ActionScript file is missing on disk: $relative")
                 }
-                if (result.failure.isNotBlank()) attempts += result.failure
+                val simpleFlag = runCatching { readPublicField(pack, "isSimple") as? Boolean }.getOrNull()
+                if (simpleFlag != true) {
+                    throw EngineException(
+                        "FFDec ScriptPack is not importable as a simple AS3 class: $relative (isSimple=$simpleFlag)",
+                    )
+                }
+                selected += pack
+                matched += relative
             }
         }
 
-        throw EngineException(
-            "No compatible FFDec AS3ScriptImporter.importScripts signature succeeded.\n" +
-                attempts.distinct().takeLast(20).joinToString("\n")
+        val unmatched = wanted - matched
+        if (unmatched.isNotEmpty()) {
+            throw EngineException(
+                "Could not map changed AS3 file(s) to FFDec ScriptPacks:\n" +
+                    unmatched.sorted().take(20).joinToString("\n") +
+                    if (pathErrors.isNotEmpty()) "\nPath lookup diagnostics:\n${pathErrors.takeLast(8).joinToString("\n")}" else "",
+            )
+        }
+        if (selected.size != wanted.size) {
+            throw EngineException("FFDec mapped ${selected.size} ScriptPacks for ${wanted.size} changed files")
+        }
+
+        val importerClass = IMPORTER_CLASSES.firstNotNullOfOrNull { name ->
+            runCatching { Class.forName(name) }.getOrNull()
+        } ?: throw EngineException("FFDec AS3ScriptImporter class is missing")
+        val importer = instantiateWithDefaults(importerClass)
+            ?: throw EngineException("Could not instantiate FFDec AS3ScriptImporter")
+        val listenerClass = Class.forName("com.jpexs.decompiler.flash.importers.ScriptImporterProgressListener")
+        require(listenerClass.isInterface) { "FFDec ScriptImporterProgressListener is not an interface" }
+
+        val successCallbacks = AtomicInteger(0)
+        val errorCallbacks = AtomicInteger(0)
+        val listener = Proxy.newProxyInstance(
+            listenerClass.classLoader ?: importerClass.classLoader,
+            arrayOf(listenerClass),
+        ) { proxy, method, arguments ->
+            when (method.name) {
+                "scriptImported" -> { successCallbacks.incrementAndGet(); null }
+                "scriptImportError" -> { errorCallbacks.incrementAndGet(); null }
+                "toString" -> "FlashForgeScriptImporterListener"
+                "hashCode" -> System.identityHashCode(proxy)
+                "equals" -> proxy === arguments?.firstOrNull()
+                else -> primitiveDefault(method.returnType)
+            }
+        }
+
+        val method = importerClass.methods.firstOrNull { candidate ->
+            val types = candidate.parameterTypes
+            candidate.name == "importScripts" && types.size == 5 &&
+                types[0].isAssignableFrom(replacer.javaClass) &&
+                types[1] == String::class.java &&
+                java.util.List::class.java.isAssignableFrom(types[2]) &&
+                types[3].isAssignableFrom(listenerClass) &&
+                java.util.List::class.java.isAssignableFrom(types[4])
+        } ?: throw EngineException(
+            "FFDec 26.6.0 five-argument importScripts(replacer, scriptsFolder, packs, listener, dependencies) API is missing",
         )
+
+        val importerMessages = Collections.synchronizedList(mutableListOf<String>())
+        val severeLogCount = AtomicInteger(0)
+        // FFDec logs parser/compiler failures from several child logger names. Attaching
+        // to the package logger captures those messages while the import lock is held.
+        val ffdecLogger = Logger.getLogger("com.jpexs")
+        val diagnosticHandler = object : Handler() {
+            override fun publish(record: LogRecord) {
+                if (record.level.intValue() >= Level.WARNING.intValue()) {
+                    if (record.level.intValue() >= Level.SEVERE.intValue()) severeLogCount.incrementAndGet()
+                    val rawMessage = record.message ?: "FFDec importer warning"
+                    val message = if (record.parameters.isNullOrEmpty()) rawMessage else runCatching {
+                        java.text.MessageFormat.format(rawMessage, record.parameters)
+                    }.getOrDefault(rawMessage)
+                    val detail = if (record.thrown != null) {
+                        val writer = StringWriter()
+                        record.thrown.printStackTrace(PrintWriter(writer))
+                        writer.toString().take(1600)
+                    } else ""
+                    val formatted = "${record.loggerName ?: "FFDec"} ${record.level}: $message" +
+                        if (detail.isNotBlank()) "\n$detail" else ""
+                    importerMessages += formatted.take(2200)
+                    DiagnosticLogger.warn("FFDEC_IMPORT_LOG", formatted.take(1800))
+                }
+            }
+            override fun flush() = Unit
+            override fun close() = Unit
+        }.apply { level = Level.ALL }
+        ffdecLogger.addHandler(diagnosticHandler)
+        val returned = try {
+            method.isAccessible = true
+            method.invoke(importer, replacer, scriptsDir.absolutePath, selected, listener, listOf(swf))
+        } catch (failure: Throwable) {
+            val cause = rootCause(failure)
+            if (cause is OutOfMemoryError) throw cause
+            val logged = importerMessages.takeLast(8).joinToString("\n")
+            throw EngineException(
+                "FFDec AS3 import invocation failed: ${cause.javaClass.simpleName}: ${cause.message}" +
+                    if (logged.isNotBlank()) "\nFFDec diagnostics:\n$logged" else "",
+            )
+        } finally {
+            ffdecLogger.removeHandler(diagnosticHandler)
+            diagnosticHandler.close()
+        }
+        val scanned = (returned as? Number)?.toInt()
+            ?: throw EngineException("FFDec importer returned a non-numeric count: ${returned?.javaClass?.name ?: "null"}")
+        val imported = successCallbacks.get()
+        val failed = errorCallbacks.get()
+        DiagnosticLogger.info(
+            "SWF_IMPORTER_RESULT",
+            "matchedFiles=${wanted.size} packs=${selected.size} importerCount=$scanned listenerImported=$imported listenerErrors=$failed severeLogs=${severeLogCount.get()} ffdecMessages=${importerMessages.size} scriptsDir=${scriptsDir.absolutePath}",
+        )
+        if (scanned != wanted.size || imported != wanted.size || failed != 0 || severeLogCount.get() != 0) {
+            val diagnosticText = importerMessages.takeLast(8).joinToString("\n---\n").take(4200)
+            val playerGlobalName = runCatching {
+                (Class.forName(CONFIGURATION_CLASS).getMethod("getPlayerSWC").invoke(null) as? File)?.name
+            }.getOrNull() ?: "missing"
+            throw EngineException(
+                "FFDec did not compile every changed AS3 file. " +
+                    "changed=${wanted.size}, importerCount=$scanned, completionCallbacks=$imported, listenerErrors=$failed, severeLogs=${severeLogCount.get()}. " +
+                    "PlayerGlobal=$playerGlobalName. " +
+                    if (diagnosticText.isNotBlank()) "\nFFDec diagnostics:\n$diagnosticText" else " No FFDec warning/error message was emitted.",
+            )
+        }
+        return "AS3 importer: returned=$scanned matched=${wanted.size} imported=$imported errors=$failed severeLogs=${severeLogCount.get()} scriptsDir=${scriptsDir.absolutePath}"
+    }
+
+    /** Re-export the just-built ABC classes and compare token streams with edited sources. */
+    private fun verifyImportedScripts(
+        rebuiltSwf: Any,
+        rebuiltPacks: List<Any>,
+        project: File,
+        changedPaths: List<String>,
+    ) {
+        val exportRoot = File(project, "export").canonicalFile
+        val sourceRoot = File(exportRoot, "scripts").canonicalFile
+        val verificationRoot = File(project, ".ffdec-verify-${UUID.randomUUID()}")
+        val verificationScripts = File(verificationRoot, "scripts")
+        if (!verificationScripts.mkdirs() && !verificationScripts.isDirectory) {
+            throw EngineException("Could not create temporary FFDec verification folder")
+        }
+        try {
+            val abcIndex = invokeNoArgs(rebuiltSwf, "getLocalAbcIndex")
+                ?: invokeNoArgs(rebuiltSwf, "getAbcIndex")
+                ?: throw EngineException("Rebuilt SWF does not expose an ABC index for import verification")
+            val settings = createScriptExportSettings(
+                Class.forName(SCRIPT_EXPORT_SETTINGS_CLASS),
+                scriptExportMode(),
+            )
+            val wanted = changedPaths.map { it.replace('\\', '/') }.toSet()
+            val verified = linkedSetOf<String>()
+            for (pack in rebuiltPacks) {
+                val pathResult = invokeCompatible(
+                    pack.javaClass, pack, "getExportFile", listOf(verificationScripts.absolutePath, settings),
+                )
+                val target = pathResult.value as? File ?: continue
+                val canonicalTarget = target.canonicalFile
+                if (!canonicalTarget.toPath().startsWith(verificationScripts.toPath())) continue
+                val relative = File(sourceRoot, canonicalTarget.relativeTo(verificationScripts).invariantSeparatorsPath)
+                    .relativeTo(exportRoot).invariantSeparatorsPath
+                if (relative !in wanted) continue
+
+                canonicalTarget.parentFile?.let { if (!it.exists() && !it.mkdirs()) throw EngineException("Could not create verification package folder") }
+                val exportResult = invokeCompatible(
+                    pack.javaClass, pack, "export", listOf(abcIndex, canonicalTarget, settings, false),
+                )
+                if (!exportResult.invoked || !canonicalTarget.isFile || canonicalTarget.length() == 0L) {
+                    throw EngineException("Could not verify imported class $relative: ${exportResult.failure}")
+                }
+                val originalEdited = safeScriptFile(project, relative).readText(Charsets.UTF_8)
+                val rebuiltSource = canonicalTarget.readText(Charsets.UTF_8)
+                if (As3TextOps.semanticFingerprint(originalEdited) != As3TextOps.semanticFingerprint(rebuiltSource)) {
+                    throw EngineException(
+                        "Rebuilt SWF did not preserve the edited ActionScript tokens for $relative. " +
+                            "The importer output was rejected to avoid delivering an unchanged or incorrect SWF.",
+                    )
+                }
+                verified += relative
+            }
+            val missing = wanted - verified
+            if (missing.isNotEmpty()) {
+                throw EngineException(
+                    "Rebuilt SWF verification could not find these changed classes:\n" + missing.sorted().take(20).joinToString("\n"),
+                )
+            }
+            DiagnosticLogger.info("SWF_IMPORT_VERIFIED", "verified=${verified.size} changed=${wanted.size} paths=${verified.sorted().joinToString(",")}")
+        } finally {
+            verificationRoot.deleteRecursively()
+        }
     }
 
     private fun createAs3Replacer(): Any? {
+        val configuration = Class.forName(CONFIGURATION_CLASS)
+        val playerSwc = configuration.getMethod("getPlayerSWC").invoke(null) as? File
+        if (playerSwc == null || !playerSwc.isFile) {
+            throw EngineException("PlayerGlobal.swc is required for FFDec AS3 compilation. Install a licensed SWC from Engine Settings.")
+        }
+        validatePlayerGlobalSwc(playerSwc)
         for (className in REPLACER_FACTORY_CLASSES) {
             val factory = runCatching { Class.forName(className) }.getOrNull() ?: continue
-            val methods = factory.methods.filter {
-                Modifier.isStatic(it.modifiers) && it.parameterCount == 0 &&
-                    (it.name.contains("replacer", true) || it.returnType.simpleName.contains("replacer", true))
+            val preferred = factory.methods.firstOrNull {
+                Modifier.isStatic(it.modifiers) && it.name == "createFFDec" && it.parameterCount == 0
             }
-            for (method in methods) {
+            if (preferred != null) {
                 try {
-                    method.isAccessible = true
-                    val value = method.invoke(null)
-                    if (value != null) return value
-                } catch (_: Throwable) {
-                    // Try another factory method.
+                    preferred.isAccessible = true
+                    val value = preferred.invoke(null)
+                    if (value != null) {
+                        val available = invokeNoArgs(value, "isAvailable") as? Boolean
+                        if (available == true) return value
+                        throw EngineException("PlayerGlobal.swc is required for FFDec AS3 compilation. Install it from Engine Settings.")
+                    }
+                } catch (failure: Throwable) {
+                    val cause = rootCause(failure)
+                    if (cause is OutOfMemoryError || cause is EngineException) throw cause
+                    DiagnosticLogger.exception("SWF_REPLACER_FACTORY_FAILED", cause, "factory=$className method=createFFDec")
                 }
             }
-            // Some FFDec builds expose a generic zero-argument factory method whose
-            // name/return type does not contain "replacer". Preserve the proven
-            // fallback, but only within the explicitly named ReplacerFactory class.
-            for (method in factory.methods.filter { Modifier.isStatic(it.modifiers) && it.parameterCount == 0 }) {
+            val byConfig = factory.methods.firstOrNull {
+                Modifier.isStatic(it.modifiers) && it.name == "createByConfig" &&
+                    it.parameterCount == 1 && it.parameterTypes[0] == Boolean::class.javaPrimitiveType
+            }
+            if (byConfig != null) {
                 try {
-                    method.isAccessible = true
-                    val value = method.invoke(null)
-                    if (value != null && value.javaClass.name.contains("replacer", ignoreCase = true)) return value
-                } catch (_: Throwable) {
-                    // Continue through the known factory methods.
+                    byConfig.isAccessible = true
+                    val value = byConfig.invoke(null, false)
+                    if (value != null) {
+                        val available = invokeNoArgs(value, "isAvailable") as? Boolean
+                        if (available == true) return value
+                        throw EngineException("PlayerGlobal.swc is required for FFDec AS3 compilation. Install it from Engine Settings.")
+                    }
+                } catch (failure: Throwable) {
+                    val cause = rootCause(failure)
+                    if (cause is OutOfMemoryError || cause is EngineException) throw cause
+                    DiagnosticLogger.exception("SWF_REPLACER_FACTORY_FAILED", cause, "factory=$className method=createByConfig(false)")
                 }
             }
         }
         for (className in REPLACER_IMPLEMENTATION_CLASSES) {
             val type = runCatching { Class.forName(className) }.getOrNull() ?: continue
-            val instance = instantiateWithDefaults(type)
-            if (instance != null) return instance
+            val constructors = type.declaredConstructors.sortedBy { it.parameterCount }
+            for (constructor in constructors) {
+                val args = arrayOfNulls<Any>(constructor.parameterCount)
+                for (index in constructor.parameterTypes.indices) {
+                    val parameter = constructor.parameterTypes[index]
+                    args[index] = when {
+                        parameter == Boolean::class.javaPrimitiveType || parameter == java.lang.Boolean::class.java -> false
+                        parameter.isPrimitive -> primitiveDefault(parameter)
+                        else -> null
+                    }
+                }
+                try {
+                    constructor.isAccessible = true
+                    val value = constructor.newInstance(*args)
+                    val available = value.javaClass.methods.firstOrNull { it.name == "isAvailable" && it.parameterCount == 0 }
+                    if (available == null || available.invoke(value) != false) return value
+                } catch (failure: Throwable) {
+                    val cause = rootCause(failure)
+                    if (cause is OutOfMemoryError) throw cause
+                }
+            }
         }
         return null
     }
 
-    /**
-     * Invoke a named FFDec method using unique, type-compatible candidates. Candidate order
-     * is deliberate for overloads containing two Lists (packages first, SWFs second).
-     */
     private fun invokeCompatible(
         owner: Class<*>,
         receiver: Any?,
@@ -1141,7 +1525,7 @@ class LocalFfdecEngine(private val context: Context) {
         return field.get(target)
     }
 
-    /** Propagate FFDec's modified flags from ABC parent tags up to the SWF. */
+
     private fun markSwfModified(swf: Any): String {
         val report = mutableListOf<String>()
         var tagged = 0
@@ -1559,6 +1943,7 @@ class LocalFfdecEngine(private val context: Context) {
         const val MAX_SWF_BYTES = 100L * MIB
         const val MAX_AS_FILE_BYTES = 3L * MIB
         private const val FFDEC_VERSION = "26.6.0"
+        private const val ANDROID_CLASS_COMPAT_CLASS = "dev.flashforge.compat.AndroidClassCompat"
         private const val MAX_REPLACE_FILES = 5000
         private const val MAX_PREVIEWS_PER_FILE = 6
         private const val MAX_RETAINED_PROJECTS = 3
@@ -1571,6 +1956,8 @@ class LocalFfdecEngine(private val context: Context) {
         private const val ORIGIN_SNAPSHOT_FILE = ".flashforge-origin.properties"
         private const val ORIGIN_MIGRATION_WARNING_FILE = ".flashforge-origin-migration-warning"
         private const val SWF_CLASS = "com.jpexs.decompiler.flash.SWF"
+        private const val CONFIGURATION_CLASS = "com.jpexs.decompiler.flash.configuration.Configuration"
+        private const val MAX_PLAYERGLOBAL_BYTES = 64L * MIB
         private const val SCRIPT_PACK_CLASS = "com.jpexs.decompiler.flash.abc.ScriptPack"
         private const val ABC_INDEXING_CLASS = "com.jpexs.decompiler.flash.abc.avm2.parser.script.AbcIndexing"
         private const val SCRIPT_EXPORT_SETTINGS_CLASS = "com.jpexs.decompiler.flash.exporters.settings.ScriptExportSettings"

@@ -64,6 +64,19 @@ jobs:
             \( -iname 'LICENSE*' -o -iname 'NOTICE*' -o -iname 'COPYING*' \
                -o -iname 'COPYRIGHT*' -o -iname 'DISCLAIMER*' -o -iname 'THIRD-PARTY*' \) -print0)
 
+
+          # Some upstream packages include the optional PlayerGlobal SWC. Package it
+          # only when the official FFDec distribution contains it; otherwise the user
+          # can install their licensed SWC through the app's Engine Settings.
+          playerglobal=$(find "$RUNNER_TEMP/ffdec-unpacked" -type f -iname 'playerglobal*.swc' -print | sort | tail -n 1 || true)
+          if [ -n "$playerglobal" ]; then
+            mkdir -p app/src/main/assets/ffdec/flashlib
+            cp "$playerglobal" app/src/main/assets/ffdec/flashlib/playerglobal32_0.swc
+            echo "Bundled optional PlayerGlobal library: $(basename "$playerglobal")"
+          else
+            echo 'PlayerGlobal was not part of the upstream ZIP; it can be installed in-app from a licensed SWC.'
+          fi
+
       - name: Compile minimal AWT compatibility stubs
         run: |
           set -euo pipefail
@@ -89,6 +102,84 @@ jobs:
           jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/exporters/modes/ScriptExportMode.class'
           jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/helpers/HighlightedTextWriter.class'
           jar tf app/libs/ffdec-all.jar | grep -E '^com/jpexs/decompiler/flash/importers/(as3/)?AS3ScriptImporter.class$'
+          jar tf app/libs/ffdec-all.jar | grep -Fx 'com/jpexs/decompiler/flash/importers/ScriptImporterProgressListener.class'
+
+      - name: Patch FFDec ProtectionDomain lookup for Android ART
+        run: |
+          set -euo pipefail
+          asm_version="9.7.1"
+          asm_jar="$RUNNER_TEMP/asm-$asm_version.jar"
+          curl --fail --location --retry 4 --retry-delay 2 \
+            "https://repo.maven.apache.org/maven2/org/ow2/asm/asm/$asm_version/asm-$asm_version.jar" \
+            -o "$asm_jar"
+          patcher_classes="$RUNNER_TEMP/ffdec-android-patcher-classes"
+          mkdir -p "$patcher_classes"
+          javac --release 8 -cp "$asm_jar" -d "$patcher_classes" \
+            $(find tools/ffdec-android-patcher/src -type f -name '*.java' -print)
+
+          # Exercise the fallback path that Android ART needs when a class has no
+          # ProtectionDomain or reports a domain without a CodeSource.
+          cat > "$RUNNER_TEMP/ffdec-android-patcher-classes/AndroidCompatProbe.java" <<'JAVA'
+          import dev.flashforge.compat.AndroidClassCompat;
+          public final class AndroidCompatProbe {
+              public static void main(String[] args) {
+                  java.security.ProtectionDomain domain = AndroidClassCompat.protectionDomain(null);
+                  if (domain == null || domain.getCodeSource() == null) {
+                      throw new IllegalStateException("Android ProtectionDomain bridge returned null metadata");
+                  }
+                  if (domain.getPermissions().elements().hasMoreElements()) {
+                      throw new IllegalStateException("Synthetic fallback unexpectedly grants permissions");
+                  }
+              }
+          }
+          JAVA
+          javac --release 8 -cp "$patcher_classes" -d "$patcher_classes" \
+            "$RUNNER_TEMP/ffdec-android-patcher-classes/AndroidCompatProbe.java"
+          java -cp "$patcher_classes" AndroidCompatProbe
+
+          # Prove that the bytecode transformer rewrites the exact virtual call site
+          # before touching the real FFDec distribution.
+          mkdir -p "$RUNNER_TEMP/ffdec-patcher-probe"
+          cat > "$RUNNER_TEMP/ffdec-patcher-probe/ProtectionDomainProbe.java" <<'JAVA'
+          import java.security.ProtectionDomain;
+          import java.util.function.Function;
+          public final class ProtectionDomainProbe {
+              public ProtectionDomain read(Class<?> type) {
+                  return type.getProtectionDomain();
+              }
+              public ProtectionDomain readMethodReference(Class<?> type) {
+                  Function<Class<?>, ProtectionDomain> accessor = Class::getProtectionDomain;
+                  return accessor.apply(type);
+              }
+              public static void main(String[] args) {
+                  ProtectionDomainProbe probe = new ProtectionDomainProbe();
+                  if (probe.read(String.class) == null || probe.read(String.class).getCodeSource() == null) {
+                      throw new IllegalStateException("Direct ProtectionDomain call was not bridged");
+                  }
+                  if (probe.readMethodReference(String.class) == null ||
+                      probe.readMethodReference(String.class).getCodeSource() == null) {
+                      throw new IllegalStateException("Method-reference ProtectionDomain call was not bridged");
+                  }
+              }
+          }
+          JAVA
+          javac --release 8 -d "$RUNNER_TEMP/ffdec-patcher-probe" \
+            "$RUNNER_TEMP/ffdec-patcher-probe/ProtectionDomainProbe.java"
+          jar cf "$RUNNER_TEMP/ffdec-patcher-probe/probe.jar" \
+            -C "$RUNNER_TEMP/ffdec-patcher-probe" ProtectionDomainProbe.class
+          patch_probe_output=$(java -cp "$asm_jar:$patcher_classes" \
+            dev.flashforge.patcher.PatchFfdecJar \
+            "$RUNNER_TEMP/ffdec-patcher-probe/probe.jar" "$patcher_classes")
+          printf '%s\n' "$patch_probe_output"
+          rewritten_count=$(printf '%s\n' "$patch_probe_output" | sed -n 's/.*rewrittenProtectionDomainCalls=\([0-9][0-9]*\).*/\1/p')
+          test "${rewritten_count:-0}" -ge 2
+          javap -classpath "$RUNNER_TEMP/ffdec-patcher-probe/probe.jar" -c -v ProtectionDomainProbe \
+            | grep -q 'AndroidClassCompat.protectionDomain'
+          java -cp "$RUNNER_TEMP/ffdec-patcher-probe/probe.jar" ProtectionDomainProbe
+
+          java -cp "$asm_jar:$patcher_classes" \
+            dev.flashforge.patcher.PatchFfdecJar app/libs/ffdec-all.jar "$patcher_classes"
+          jar tf app/libs/ffdec-all.jar | grep -Fx 'dev/flashforge/compat/AndroidClassCompat.class'
 
       - name: Dump FFDec importer API for diagnostics
         if: always()
@@ -110,8 +201,8 @@ jobs:
             done < api/importer-classes.txt
           fi
 
-      - name: Test Android packaging helpers
-        run: python3 -m unittest scripts.test_ffdec_jar_builder scripts.test_verify_apk scripts.test_single_pass_export -v
+      - name: Test Android packaging and source contracts
+        run: python3 -m unittest scripts.test_ffdec_jar_builder scripts.test_verify_apk scripts.test_single_pass_export scripts.test_ui_and_import_contracts -v
 
       - name: Run FlashForge unit tests
         run: gradle --no-daemon --stacktrace :app:testDebugUnitTest

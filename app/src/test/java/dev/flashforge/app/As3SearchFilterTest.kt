@@ -21,10 +21,10 @@ class As3SearchFilterTest {
     fun lineStartsHandlesTrailingNewlineAndCrlf() {
         assertEquals(listOf(0), As3TextOps.lineStarts("").toList())
         assertEquals(listOf(0, 2), As3TextOps.lineStarts("a\n").toList())
-        assertEquals(listOf(0, 3, 6), As3TextOps.lineStarts("ab\r\ncd\r\n").toList())
+        assertEquals(listOf(0, 4, 8), As3TextOps.lineStarts("ab\r\ncd\r\n").toList())
         val starts = As3TextOps.lineStarts("ab\r\ncd")
         assertEquals(2, As3TextOps.lineEnd("ab\r\ncd", starts, 0))
-        assertEquals(5, As3TextOps.lineEnd("ab\r\ncd", starts, 1))
+        assertEquals(6, As3TextOps.lineEnd("ab\r\ncd", starts, 1))
     }
 
     @Test

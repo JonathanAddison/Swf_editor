@@ -1,0 +1,243 @@
+name: Decompile SWF
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '*.swf'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: decompile
+  cancel-in-progress: true
+
+jobs:
+  decompile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Locate SWF in repo root
+        run: |
+          set -euo pipefail
+          SWF=$(find . -maxdepth 1 -type f -iname '*.swf' | head -1 || true)
+          if [ -z "$SWF" ]; then
+            echo "::error::No .swf found in repo root"
+            ls -la
+            exit 1
+          fi
+          echo "SWF_PATH=$SWF" >> "$GITHUB_ENV"
+          echo "SWF_NAME=$(basename "$SWF" .swf)" >> "$GITHUB_ENV"
+          echo "found: $SWF"
+          ls -la "$SWF"
+          python3 - "$SWF" <<'PY'
+          import sys, struct
+          p = sys.argv[1]
+          b = open(p,'rb').read(8)
+          sig = b[:3].decode('ascii','replace')
+          ver = b[3]
+          flen = struct.unpack_from('<I', b, 4)[0]
+          print("signature=%s version=%d declaredLength=%d" % (sig, ver, flen))
+          if sig not in ("FWS","CWS","ZWS"):
+              raise SystemExit("not a valid SWF header")
+          PY
+
+      - name: Download FFDec
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ffdec
+          curl -fsSL --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/jindrapetrik/jpexs-decompiler/releases?per_page=20" \
+            -o /tmp/rels.json
+          if [ "$(jq -r 'type' /tmp/rels.json)" != "array" ]; then
+            head -c 400 /tmp/rels.json; exit 1
+          fi
+          TAG=$(jq -r '[.[] | select(.assets[]?.name | test("\\.zip$"))][0].tag_name' /tmp/rels.json)
+          URL=$(jq -r '[.[] | .assets[]? | select(.name|test("^ffdec.*\\.zip$")) | .browser_download_url][0] // empty' /tmp/rels.json)
+          if [ -z "$URL" ]; then
+            URL=$(jq -r '[.[] | .assets[]? | select(.name|endswith(".zip")) | .browser_download_url][0] // empty' /tmp/rels.json)
+          fi
+          echo "FFDEC_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "release: $TAG"
+          echo "asset:   $URL"
+          curl -fsSL --retry 3 "$URL" -o /tmp/ffdec.zip
+          unzip -o -q /tmp/ffdec.zip -d /tmp/ffdec
+          JAR=$(find /tmp/ffdec -maxdepth 3 -name 'ffdec.jar' | head -1 || true)
+          if [ -z "$JAR" ]; then
+            JAR=$(find /tmp/ffdec -maxdepth 3 -name '*.jar' | head -1)
+          fi
+          echo "FFDEC_JAR=$JAR" >> "$GITHUB_ENV"
+          echo "jar: $JAR"
+          ls -la /tmp/ffdec
+
+      - name: Capture FFDec CLI help
+        run: |
+          set -uo pipefail
+          mkdir -p docs
+          java -Djava.awt.headless=true -Xmx3g -jar "$FFDEC_JAR" -help > docs/ffdec-help.txt 2>&1 || true
+          echo "----- export section -----"
+          grep -n -i -A 14 -- '-export' docs/ffdec-help.txt | head -80 || true
+          echo "--------------------------"
+          wc -l docs/ffdec-help.txt
+
+      - name: Export ActionScript 3 (readable source)
+        run: |
+          set -uo pipefail
+          OUT=decompiled/scripts
+          mkdir -p "$OUT"
+          J="java -Djava.awt.headless=true -Xmx4g -jar $FFDEC_JAR"
+
+          try() {
+            echo "::group::try: $*"
+            rm -rf "$OUT"; mkdir -p "$OUT"
+            $J "$@" > /tmp/attempt.log 2>&1
+            local rc=$?
+            tail -25 /tmp/attempt.log
+            local n
+            n=$(find "$OUT" -name '*.as' -type f 2>/dev/null | wc -l)
+            echo "exit=$rc  asFiles=$n"
+            echo "::endgroup::"
+            [ "$n" -gt 0 ]
+          }
+
+          OK=0
+          for args in \
+            "-export script $OUT $SWF_PATH" \
+            "-export script:as $OUT $SWF_PATH" \
+            "-export as $OUT $SWF_PATH" \
+            "-export script $OUT $SWF_PATH --format script:as"
+          do
+            if try $args; then
+              echo "WORKED: $args"
+              echo "FFDEC_EXPORT_ARGS=$args" >> "$GITHUB_ENV"
+              OK=1
+              break
+            fi
+          done
+
+          if [ "$OK" -ne 1 ]; then
+            echo "::error::AS3 export failed with all known syntaxes. See docs/ffdec-help.txt artifact."
+            exit 1
+          fi
+
+          echo "total .as files: $(find "$OUT" -name '*.as' | wc -l)"
+          du -sh "$OUT"
+
+      - name: Export P-code (fallback reference)
+        if: always()
+        run: |
+          set -uo pipefail
+          OUT=decompiled/pcode
+          mkdir -p "$OUT"
+          J="java -Djava.awt.headless=true -Xmx4g -jar $FFDEC_JAR"
+          for args in "-export pcode $OUT $SWF_PATH" "-export script:pcode $OUT $SWF_PATH"
+          do
+            rm -rf "$OUT"; mkdir -p "$OUT"
+            $J $args > /tmp/pcode.log 2>&1 || true
+            n=$(find "$OUT" -type f | wc -l)
+            echo "try [$args] -> files=$n"
+            if [ "$n" -gt 0 ]; then break; fi
+          done
+          tail -15 /tmp/pcode.log || true
+
+      - name: Build readable index
+        if: always()
+        run: |
+          set -uo pipefail
+          python3 - <<'PY'
+          import os, re, io
+
+          root = "decompiled/scripts"
+          rows = []
+          total_lines = 0
+          for dirpath, _, files in os.walk(root):
+              for fn in sorted(files):
+                  if not fn.endswith(".as"):
+                      continue
+                  fp = os.path.join(dirpath, fn)
+                  rel = os.path.relpath(fp, root)
+                  try:
+                      txt = open(fp, encoding="utf-8", errors="replace").read()
+                  except Exception:
+                      txt = ""
+                  lines = txt.count("\n") + 1
+                  total_lines += lines
+                  pkg = ""
+                  m = re.search(r'^\s*package\s+([A-Za-z0-9_.]*)', txt, re.M)
+                  if m:
+                      pkg = m.group(1)
+                  cls = os.path.splitext(fn)[0]
+                  full = (pkg + "." + cls) if pkg else cls
+                  kind = "interface" if re.search(r'\binterface\s+' + re.escape(cls) + r'\b', txt) else "class"
+                  rows.append((full, kind, lines, rel))
+
+          rows.sort(key=lambda r: r[0].lower())
+
+          os.makedirs("decompiled", exist_ok=True)
+          with io.open("decompiled/INDEX.md", "w", encoding="utf-8") as f:
+              f.write("# Class index\n\n")
+              f.write("%d classes, %d lines of ActionScript\n\n" % (len(rows), total_lines))
+              f.write("| Class | Kind | Lines | File |\n|---|---|---:|---|\n")
+              for full, kind, lines, rel in rows:
+                  f.write("| `%s` | %s | %d | [open](scripts/%s) |\n" % (full, kind, lines, rel))
+
+          pkgs = {}
+          for full, kind, lines, rel in rows:
+              p = full.rsplit(".", 1)[0] if "." in full else "(default package)"
+              pkgs.setdefault(p, []).append(full.rsplit(".", 1)[-1])
+          with io.open("decompiled/PACKAGES.md", "w", encoding="utf-8") as f:
+              f.write("# Package tree\n\n")
+              for p in sorted(pkgs, key=str.lower):
+                  f.write("## %s  (%d)\n\n" % (p, len(pkgs[p])))
+                  for c in sorted(pkgs[p], key=str.lower):
+                      f.write("- %s\n" % c)
+                  f.write("\n")
+
+          with io.open("decompiled/README.md", "w", encoding="utf-8") as f:
+              f.write("# Decompiled: %s\n\n" % os.environ.get("SWF_NAME", "swf"))
+              f.write("Produced by FFDec `%s`.\n\n" % os.environ.get("FFDEC_TAG", "?"))
+              f.write("Export command that worked:\n\n```\nffdec %s\n```\n\n" % os.environ.get("FFDEC_EXPORT_ARGS", "?"))
+              f.write("- `scripts/` - readable ActionScript 3, one file per class\n")
+              f.write("- `pcode/` - AVM2 p-code listing (bytecode level reference)\n")
+              f.write("- [INDEX.md](INDEX.md) - all classes with links\n")
+              f.write("- [PACKAGES.md](PACKAGES.md) - package tree\n\n")
+              f.write("Classes: **%d** | Lines: **%d**\n" % (len(rows), total_lines))
+
+          print("indexed %d classes, %d lines" % (len(rows), total_lines))
+          PY
+
+      - name: Commit results to repo
+        if: always()
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add decompiled docs/ffdec-help.txt
+          if git diff --cached --quiet; then
+            echo "nothing to commit"
+          else
+            git commit -m "decompile: ${SWF_NAME} via FFDec ${FFDEC_TAG}"
+            git push
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: decompiled-${{ env.SWF_NAME }}
+          path: |
+            decompiled/**
+            docs/ffdec-help.txt
+          if-no-files-found: warn

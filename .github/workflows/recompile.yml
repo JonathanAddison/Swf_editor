@@ -1,0 +1,308 @@
+name: Recompile SWF
+
+on:
+  workflow_dispatch:
+    inputs:
+      swf:
+        description: 'Source SWF path in repo (empty = auto)'
+        required: false
+        default: ''
+      scripts:
+        description: 'Edited .as files, space separated (empty = auto from git)'
+        required: false
+        default: ''
+      export_base:
+        description: 'Folder given to -export (contains scripts/)'
+        required: false
+        default: 'decompiled/scripts'
+      ffdec_tag:
+        description: 'FFDec release tag'
+        required: false
+        default: 'nightly3746'
+
+permissions:
+  contents: write
+
+jobs:
+  recompile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Locate source SWF and edited scripts
+        env:
+          IN_SWF: ${{ inputs.swf }}
+          IN_SCRIPTS: ${{ inputs.scripts }}
+          IN_BASE: ${{ inputs.export_base }}
+        run: |
+          set -euo pipefail
+
+          SWF="$IN_SWF"
+          if [ -z "$SWF" ]; then
+            SWF=$(find . -maxdepth 1 -type f -iname '*.swf' | head -1 || true)
+          fi
+          if [ -z "$SWF" ] || [ ! -f "$SWF" ]; then
+            echo "::error::source SWF not found"; ls -la; exit 1
+          fi
+          echo "SWF_PATH=$SWF" >> "$GITHUB_ENV"
+          echo "SWF_NAME=$(basename "$SWF" .swf)" >> "$GITHUB_ENV"
+          echo "source: $SWF"
+
+          BASE="$IN_BASE"
+          if [ ! -d "$BASE" ]; then
+            BASE=$(find . -maxdepth 3 -type d -name scripts | head -1 | xargs -r dirname || true)
+          fi
+          if [ -z "$BASE" ] || [ ! -d "$BASE" ]; then
+            echo "::error::export base folder not found"
+            find . -maxdepth 3 -type d | head -40
+            exit 1
+          fi
+          echo "EXPORT_BASE=$BASE" >> "$GITHUB_ENV"
+          echo "export base: $BASE"
+          find "$BASE" -maxdepth 3 -type d | head -20
+
+          EDITED="$IN_SCRIPTS"
+          if [ -z "$EDITED" ]; then
+            DECC=$(git log --format=%H --grep='decompile:' -1 || true)
+            if [ -n "$DECC" ]; then
+              EDITED=$(git diff --name-only "$DECC" HEAD -- '*.as' | tr '\n' ' ')
+              echo "diff base: $DECC"
+            fi
+          fi
+          if [ -z "$EDITED" ]; then
+            EDITED=$(git diff --name-only HEAD~1 HEAD -- '*.as' 2>/dev/null | tr '\n' ' ' || true)
+          fi
+          if [ -z "$EDITED" ]; then
+            echo "::error::no edited .as found. Re-run with 'scripts' input, e.g:"
+            echo "  decompiled/scripts/scripts/de/sponsorads/thesign/model/InAppModel.as"
+            exit 1
+          fi
+          for f in $EDITED; do
+            if [ ! -f "$f" ]; then echo "::error::missing $f"; exit 1; fi
+          done
+          echo "EDITED=$EDITED" >> "$GITHUB_ENV"
+          echo "edited:"
+          for f in $EDITED; do echo "  $f"; done
+
+      - name: Download FFDec
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT: ${{ inputs.ffdec_tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/ffdec
+          curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/jindrapetrik/jpexs-decompiler/releases?per_page=60" -o /tmp/rels.json
+          if [ "$(jq -r 'type' /tmp/rels.json)" != "array" ]; then head -c 400 /tmp/rels.json; exit 1; fi
+
+          RECORDED=$(grep -oP 'Produced by FFDec `\K[^`]+' decompiled/README.md 2>/dev/null | head -1 || true)
+          TARGET="$WANT"
+          if [ -n "$RECORDED" ]; then TARGET="$RECORDED"; fi
+          echo "recorded tag: ${RECORDED:-none}, using: $TARGET"
+
+          URL=$(jq -r --arg t "$TARGET" '[.[] | select(.tag_name==$t) | .assets[]? | select(.name|test("^ffdec.*\\.zip$")) | .browser_download_url][0] // empty' /tmp/rels.json)
+          if [ -z "$URL" ]; then
+            echo "tag $TARGET not found, using newest"
+            URL=$(jq -r '[.[] | .assets[]? | select(.name|test("^ffdec.*\\.zip$")) | .browser_download_url][0] // empty' /tmp/rels.json)
+            TARGET=$(jq -r '[.[] | select(.assets[]?.name|test("^ffdec.*\\.zip$"))][0].tag_name' /tmp/rels.json)
+          fi
+          echo "FFDEC_TAG=$TARGET" >> "$GITHUB_ENV"
+          curl -fsSL --retry 3 "$URL" -o /tmp/ffdec.zip
+          unzip -o -q /tmp/ffdec.zip -d /tmp/ffdec
+          JAR=$(find /tmp/ffdec -maxdepth 3 -name 'ffdec.jar' | head -1 || true)
+          if [ -z "$JAR" ]; then JAR=$(find /tmp/ffdec -maxdepth 3 -name '*.jar' | head -1); fi
+          echo "FFDEC_JAR=$JAR" >> "$GITHUB_ENV"
+          echo "jar: $JAR"
+
+      - name: Record CLI help
+        run: |
+          set -uo pipefail
+          mkdir -p docs
+          J="java -Djava.awt.headless=true -Xmx2g -jar $FFDEC_JAR"
+          $J -help -importScript > docs/help-importScript.txt 2>&1 || true
+          $J -listconfigs        > docs/listconfigs.txt       2>&1 || true
+          echo "===== -importScript usage ====="
+          sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' docs/help-importScript.txt | head -14
+
+      - name: Import and verify
+        run: |
+          python3 - <<'PY'
+          import os, re, shutil, subprocess
+
+          JAR   = os.environ['FFDEC_JAR']
+          SRC   = os.environ['SWF_PATH']
+          NAME  = os.environ['SWF_NAME']
+          BASE  = os.environ['EXPORT_BASE'].rstrip('/')
+          FILES = [f for f in os.environ.get('EDITED','').split() if f.strip()]
+          WORK, DIST = 'work_import', 'dist'
+          for d in (WORK, DIST, 'docs', 'docs/attempts'):
+              os.makedirs(d, exist_ok=True)
+
+          orig = open(SRC,'rb').read()
+          ANSI = re.compile(r'\x1b\[[0-9;]*[A-Za-z]|\[[0-9;]*m')
+          report = ['# Recompile report','',
+                    'FFDec: `%s`' % os.environ.get('FFDEC_TAG','?'),
+                    'Source: `%s` (%d bytes)' % (SRC, len(orig)),
+                    'Export base: `%s`' % BASE,
+                    'Edited files: %d' % len(FILES), '']
+
+          def run(args, timeout=3000):
+              cmd = ['java','-Djava.awt.headless=true','-Xmx4g','-jar',JAR] + args
+              print('RUN:', ' '.join(cmd), flush=True)
+              try:
+                  p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+                  return p.returncode, ANSI.sub('', (p.stdout or '') + (p.stderr or ''))
+              except subprocess.TimeoutExpired:
+                  return -9, 'TIMEOUT'
+
+          def rels(f):
+              f = f.replace('\\','/')
+              out = []
+              i = f.rfind('/scripts/')
+              if i >= 0: out.append(f[i+1:])
+              b = BASE + '/'
+              if f.startswith(b): out.append(f[len(b):])
+              j = f.find('/scripts/')
+              if j >= 0: out.append(f[j+1:])
+              out.append('scripts/' + os.path.basename(f))
+              seen = set(); r = []
+              for c in out:
+                  if c not in seen: seen.add(c); r.append(c)
+              return r
+
+          def stage(k):
+              st = os.path.join(WORK, 'stage%d' % k)
+              if os.path.exists(st): shutil.rmtree(st)
+              n = 0
+              for f in FILES:
+                  rr = rels(f)
+                  if k >= len(rr): continue
+                  dst = os.path.join(st, rr[k])
+                  os.makedirs(os.path.dirname(dst), exist_ok=True)
+                  shutil.copyfile(f, dst); n += 1
+              return st if n == len(FILES) and n > 0 else None
+
+          folders = []
+          for k in range(4):
+              st = stage(k)
+              if st:
+                  folders.append(('staged layout %d' % k, st))
+                  print('layout %d:' % k, rels(FILES[0])[k])
+          folders.append(('export base', BASE))
+          folders.append(('parent of base', os.path.dirname(BASE) or '.'))
+
+          plan = []
+          for air in (True, False):
+              for err in ('abort', 'ignore'):
+                  for label, folder in folders:
+                      plan.append((label, folder, air, err))
+
+          def valid(p):
+              if not os.path.isfile(p): return False, 'no output file'
+              b = open(p,'rb').read()
+              if len(b) < 64: return False, 'too small'
+              if b[:3] not in (b'FWS', b'CWS', b'ZWS'): return False, 'bad SWF header'
+              if b == orig: return False, 'identical to source (edit not applied)'
+              return True, '%d bytes (%+d)' % (len(b), len(b)-len(orig))
+
+          win  = os.path.join(WORK, 'in.swf')
+          wout = os.path.join(WORK, 'out.swf')
+          success = None
+          lastlog = ''
+
+          for n, (label, folder, air, err) in enumerate(plan):
+              shutil.copyfile(SRC, win)
+              if os.path.exists(wout): os.remove(wout)
+              pre = (['-air'] if air else []) + ['-onerror', err]
+              args = pre + ['-importScript', win, wout, folder]
+              rc, log = run(args)
+              open('docs/attempts/%02d.log' % n, 'w').write(' '.join(args) + '\n\n' + log)
+              ok, msg = valid(wout)
+              print('  [%02d] %s air=%s err=%s -> rc=%s %s' % (n, label, air, err, rc, msg))
+              tail = '\n'.join([l for l in log.strip().splitlines() if l.strip()][-10:])
+              if tail: print('       ' + tail.replace('\n', '\n       '))
+              lastlog = log
+              if ok:
+                  success = (label, folder, air, err, args, msg)
+                  break
+
+          if not success:
+              report += ['## FAILED', '',
+                         'No attempt produced a changed, valid SWF.', '',
+                         'Last output:', '```', lastlog[-4000:], '```', '',
+                         'See `docs/attempts/*.log` for every attempt.']
+              open('docs/recompile-report.md','w').write('\n'.join(report))
+              raise SystemExit('import failed - see docs/attempts and report')
+
+          label, folder, air, err, args, msg = success
+          final = os.path.join(DIST, NAME + '-mod.swf')
+          shutil.copyfile(wout, final)
+          data = open(final,'rb').read()
+
+          rc2, log2 = run(['-dumpAS3', final])
+          open('docs/dumpAS3-mod.txt','w').write(log2)
+          lines = len([l for l in log2.splitlines() if l.strip()])
+
+          rc3, log3 = run(['-export','script', os.path.join(WORK,'verify'), final])
+          open('docs/reexport.log','w').write(log3)
+          os.makedirs('docs/reexported', exist_ok=True)
+          copied = 0
+          vroot = os.path.join(WORK,'verify')
+          for f in FILES:
+              bn = os.path.basename(f)
+              for dp, _, fns in os.walk(vroot):
+                  if bn in fns:
+                      shutil.copyfile(os.path.join(dp,bn), os.path.join('docs/reexported', bn))
+                      copied += 1
+                      break
+
+          report += ['## SUCCESS', '',
+                     'Working command:', '```',
+                     'java -jar ffdec.jar ' + ' '.join(args), '```', '',
+                     'Layout: **%s** | folder: `%s` | -air: **%s** | -onerror: %s' % (label, folder, air, err), '',
+                     '| | bytes |', '|---|---:|',
+                     '| source | %d |' % len(orig),
+                     '| modified | %d |' % len(data),
+                     '| delta | %+d |' % (len(data)-len(orig)), '',
+                     'Parse check `-dumpAS3`: rc=%s, %d lines' % (rc2, lines), '',
+                     'Re-exported %d edited class(es) into `docs/reexported/`.' % copied, '',
+                     'Output: `%s`' % final]
+          open('docs/recompile-report.md','w').write('\n'.join(report))
+          print('DONE ->', final, msg)
+          PY
+
+      - name: Commit result
+        if: always()
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f dist docs
+          if git diff --cached --quiet; then
+            echo "nothing to commit"
+          else
+            git commit -m "recompile: ${SWF_NAME}-mod.swf via FFDec ${FFDEC_TAG}"
+            git push
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: swf-modified
+          path: |
+            dist/*.swf
+            docs/recompile-report.md
+            docs/reexported/**
+            docs/attempts/**
+            docs/dumpAS3-mod.txt
+          if-no-files-found: warn

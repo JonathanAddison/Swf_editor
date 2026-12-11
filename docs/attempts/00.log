@@ -1,0 +1,3 @@
+-air -onerror abort -importScript work_import/in.swf work_import/out.swf work_import/stage0
+
+Using the directory: /home/runner/work/Swf_editor/Swf_editor/work_import/stage0/scripts

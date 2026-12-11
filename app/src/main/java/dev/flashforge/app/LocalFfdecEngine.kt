@@ -488,15 +488,39 @@ class LocalFfdecEngine(private val context: Context) {
         searchPaths(project, allScriptPaths(project), query, caseSensitive)
     }
 
+    /**
+     * True "search within results": keeps only lines that contain BOTH the executed
+     * [originalQuery] and the filter [query] (or every query line of a file whose path
+     * matches the filter). Counts and previews describe the executed query, so the
+     * badge, the preview rows and Replace All stay consistent with each other.
+     */
     fun searchWithinResults(
         projectId: String,
         query: String,
         paths: List<String>,
         caseSensitive: Boolean,
+        originalQuery: String,
     ): SearchResponse = lock.withLock {
         require(query.isNotEmpty()) { "Filter text cannot be empty" }
+        require(originalQuery.isNotEmpty()) { "No executed search to narrow; run Search first" }
         val project = projectDir(projectId)
-        searchPaths(project, paths.distinct(), query, caseSensitive)
+        val results = mutableListOf<SearchHit>()
+        var total = 0
+        for (path in paths.distinct()) {
+            val file = try {
+                safeScriptFile(project, path)
+            } catch (_: Exception) {
+                continue
+            }
+            if (file.length() > MAX_AS_FILE_BYTES) continue
+            val text = file.readText(Charsets.UTF_8)
+            val filtered = As3TextOps.filterResultLines(text, path, originalQuery, query, caseSensitive)
+            if (filtered.count == 0) continue
+            total += filtered.count
+            val starts = As3TextOps.lineStarts(text)
+            results += SearchHit(path, file.name, filtered.count, buildPreviews(text, starts, filtered.lines, originalQuery, caseSensitive))
+        }
+        SearchResponse(results.size, total, results)
     }
 
     /**
@@ -509,6 +533,7 @@ class LocalFfdecEngine(private val context: Context) {
         replacement: String,
         paths: List<String>,
         caseSensitive: Boolean,
+        filter: String? = null,
     ): ReplaceResult = lock.withLock {
         require(query.isNotEmpty()) { "Search text cannot be empty" }
         require(paths.size <= MAX_REPLACE_FILES) { "Too many files selected for one Replace All transaction" }
@@ -524,7 +549,7 @@ class LocalFfdecEngine(private val context: Context) {
                 val source = safeScriptFile(project, path)
                 if (source.length() > MAX_AS_FILE_BYTES) throw EngineException("${source.name} is larger than 3 MiB")
                 val original = source.readText(Charsets.UTF_8)
-                val (changedText, count) = As3TextOps.replaceAllCounted(original, query, replacement, caseSensitive)
+                val (changedText, count) = As3TextOps.replaceAllFiltered(original, path, query, filter, replacement, caseSensitive)
                 if (count == 0) continue
 
                 val stage = File(source.parentFile, ".${source.name}.${UUID.randomUUID()}.stage")
@@ -1824,25 +1849,62 @@ class LocalFfdecEngine(private val context: Context) {
             }
             if (file.length() > MAX_AS_FILE_BYTES) continue
             val text = file.readText(Charsets.UTF_8)
-            val count = As3TextOps.countMatches(text, query, caseSensitive)
+            val starts = As3TextOps.lineStarts(text)
+            val count: Int
+            val matchedLines: List<Int>
+            if (query.indexOf('\n') < 0 && query.indexOf('\r') < 0) {
+                // Single-line query: one allocation-light pass. Per-line counts sum to the
+                // whole-text count because a match without line breaks cannot cross lines.
+                var sum = 0
+                val lines = ArrayList<Int>()
+                for (line in starts.indices) {
+                    val n = As3TextOps.countMatchesIn(text, query, caseSensitive, starts[line], As3TextOps.lineEnd(text, starts, line))
+                    if (n > 0) {
+                        sum += n
+                        lines.add(line)
+                    }
+                }
+                count = sum
+                matchedLines = lines
+            } else {
+                // Multiline query: whole-text scan, then map each match to its starting line.
+                val matches = As3TextOps.findMatches(text, query, caseSensitive)
+                count = matches.size
+                val lines = linkedSetOf<Int>()
+                for (match in matches) {
+                    var lo = 0
+                    var hi = starts.size - 1
+                    while (lo < hi) {
+                        val mid = (lo + hi + 1) ushr 1
+                        if (starts[mid] <= match.start) lo = mid else hi = mid - 1
+                    }
+                    lines.add(lo)
+                }
+                matchedLines = lines.toList()
+            }
             if (count == 0) continue
             total += count
-            val previews = mutableListOf<CodePreview>()
-            val lines = text.split('\n')
-            lines.forEachIndexed { index, line ->
-                if (As3TextOps.countMatches(line, query, caseSensitive) > 0 && previews.size < MAX_PREVIEWS_PER_FILE) {
-                    val firstContextLine = (index - 1).coerceAtLeast(0)
-                    val lastContextLine = (index + 1).coerceAtMost(lines.lastIndex)
-                    val snippet = (firstContextLine..lastContextLine).joinToString("\n") { contextIndex ->
-                        val marker = if (contextIndex == index) "›" else " "
-                        "$marker ${contextIndex + 1}: ${previewLine(lines[contextIndex], query, caseSensitive)}"
-                    }
-                    previews += CodePreview(index + 1, snippet)
-                }
-            }
-            results += SearchHit(path, file.name, count, previews)
+            results += SearchHit(path, file.name, count, buildPreviews(text, starts, matchedLines, query, caseSensitive))
         }
         return SearchResponse(results.size, total, results)
+    }
+
+    /** Builds up to MAX_PREVIEWS_PER_FILE context snippets from already-known matching line indices. */
+    private fun buildPreviews(text: String, starts: IntArray, matchedLines: List<Int>, query: String, caseSensitive: Boolean): List<CodePreview> {
+        if (matchedLines.isEmpty()) return emptyList()
+        val previews = ArrayList<CodePreview>(MAX_PREVIEWS_PER_FILE)
+        for (line in matchedLines) {
+            if (previews.size >= MAX_PREVIEWS_PER_FILE) break
+            val firstContextLine = (line - 1).coerceAtLeast(0)
+            val lastContextLine = (line + 1).coerceAtMost(starts.size - 1)
+            val snippet = (firstContextLine..lastContextLine).joinToString("\n") { contextLine ->
+                val marker = if (contextLine == line) "›" else " "
+                val content = text.substring(starts[contextLine], As3TextOps.lineEnd(text, starts, contextLine))
+                "$marker ${contextLine + 1}: ${previewLine(content, query, caseSensitive)}"
+            }
+            previews += CodePreview(line + 1, snippet)
+        }
+        return previews
     }
 
     private fun treeNode(path: File, exportRoot: File, depth: Int = 0): TreeNode {

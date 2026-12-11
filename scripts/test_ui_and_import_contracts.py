@@ -6,6 +6,7 @@ MAIN = ROOT / "app/src/main/java/dev/flashforge/app/MainActivity.kt"
 ENGINE = ROOT / "app/src/main/java/dev/flashforge/app/LocalFfdecEngine.kt"
 MODELS = ROOT / "app/src/main/java/dev/flashforge/app/Models.kt"
 OPS = ROOT / "app/src/main/java/dev/flashforge/app/As3TextOps.kt"
+SYNTAX = ROOT / "app/src/main/java/dev/flashforge/app/As3Syntax.kt"
 COMPAT = ROOT / "tools/ffdec-android-patcher/src/dev/flashforge/compat/AndroidClassCompat.java"
 PATCHER = ROOT / "tools/ffdec-android-patcher/src/dev/flashforge/patcher/PatchFfdecJar.java"
 WORKFLOW = ROOT / ".github/workflows/android.yml"
@@ -16,6 +17,7 @@ class WorkspaceUiContractsTest(unittest.TestCase):
     def setUpClass(cls):
         cls.main = MAIN.read_text(encoding="utf-8")
         cls.models = MODELS.read_text(encoding="utf-8")
+        cls.syntax = SYNTAX.read_text(encoding="utf-8")
 
     def test_search_editor_inputs_are_compact_and_options_are_collapsible(self):
         self.assertIn("height: androidx.compose.ui.unit.Dp = 30.dp", self.main)
@@ -52,9 +54,7 @@ class WorkspaceUiContractsTest(unittest.TestCase):
         self.assertIn("visibleSearchTreeRows(resultTree, expandedPaths)", self.main)
         self.assertIn("hit?.let { onOpen(it.path) }", self.main)
         self.assertIn('Text(if (expanded) "▾" else "›"', self.main)
-        self.assertIn("hit?.let { onOpen(it.path) }", self.main)
-        self.assertIn(".clickable { onOpen(hit.path) }", self.main)
-        self.assertIn(".clickable { onOpen(hit.path) }", self.main)
+        self.assertIn("onOpenLine(hit.path, preview.line)", self.main)
         self.assertIn("expandedSearchPaths = searchDirectoryPaths(result.results)", self.main)
         self.assertIn("fun visibleSearchTreeRows", self.models)
 
@@ -63,16 +63,53 @@ class WorkspaceUiContractsTest(unittest.TestCase):
         self.assertIn('expanded_search_paths_$projectId', self.main)
         self.assertIn('putStringSet("expanded_search_paths_$projectId"', self.main)
 
-    def test_editor_uses_as3_syntax_transformation_and_legend(self):
-        self.assertIn("visualTransformation = remember { As3SyntaxVisualTransformation() }", self.main)
+    def test_editor_highlighting_is_background_and_cached(self):
+        self.assertIn('"package", "import", "class", "interface"', self.syntax)
+        self.assertIn("startsMetadataAnnotation(source, start)", self.syntax)
+        self.assertIn("MAX_HIGHLIGHT_CHARS", self.syntax)
+        self.assertIn("As3SyntaxLexer.analyze(text)", self.main)
+        self.assertIn("Dispatchers.Default", self.main)
+        self.assertIn("visualTransformation = syntaxTransformation", self.main)
+        self.assertIn("cache by mutableStateOf", self.main)
         self.assertIn('Text("AS3", color = Cyan', self.main)
-        self.assertIn('"package", "import", "class", "interface"', self.main)
-        self.assertIn('Color(0xFFC8F28B)', self.main)
-        self.assertIn("startsMetadataAnnotation(start)", self.main)
+        self.assertIn("Color(0xFFC8F28B)", self.main)
+        self.assertNotIn("content.lines().size", self.main)
 
     def test_search_preview_is_visible_and_tappable_for_file_hits(self):
-        self.assertIn("val preview = hit?.previews?.firstOrNull()", self.main)
-        self.assertIn(".clickable { onOpen(hit.path) }", self.main)
+        self.assertIn("hit.previews.forEach { preview ->", self.main)
+        self.assertIn(".clickable { onOpenLine(hit.path, preview.line) }", self.main)
+        self.assertIn("more match(es) in this file", self.main)
+
+
+class SearchFilterSemanticsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = ENGINE.read_text(encoding="utf-8")
+        cls.ops = OPS.read_text(encoding="utf-8")
+        cls.main = MAIN.read_text(encoding="utf-8")
+
+    def test_filter_narrows_the_executed_query_line_by_line(self):
+        self.assertIn("originalQuery: String", self.engine)
+        self.assertIn("As3TextOps.filterResultLines(text, path, originalQuery, query, caseSensitive)", self.engine)
+        self.assertIn("fun filterResultLines(", self.ops)
+        self.assertIn("fun lineStarts(", self.ops)
+        self.assertIn("fun countMatchesIn(", self.ops)
+        self.assertIn("localEngine.searchWithinResults(projectId, filterSnapshot, paths, executedCaseSnapshot, executedQuerySnapshot)", self.main)
+
+    def test_replace_all_honors_the_applied_filter(self):
+        self.assertIn("filter: String? = null", self.engine)
+        self.assertIn("As3TextOps.replaceAllFiltered(original, path, query, filter, replacement, caseSensitive)", self.engine)
+        self.assertIn("fun replaceAllFiltered(", self.ops)
+        self.assertIn("appliedResultFilter.ifBlank { null }", self.main)
+        self.assertIn("check(replaced == kept.count)", self.ops)
+
+    def test_search_is_single_pass_without_global_split(self):
+        start = self.engine.index("private fun searchPaths(")
+        end = self.engine.index("private fun buildPreviews(", start)
+        body = self.engine[start:end]
+        self.assertIn("As3TextOps.lineStarts(text)", body)
+        self.assertIn("As3TextOps.countMatchesIn(", body)
+        self.assertNotIn("text.split('\\n')", body)
 
 
 class FfdecImportContractsTest(unittest.TestCase):

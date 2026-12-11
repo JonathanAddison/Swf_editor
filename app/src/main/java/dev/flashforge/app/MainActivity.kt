@@ -102,6 +102,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
 import java.util.concurrent.atomic.AtomicReference
 
 private val Ink = Color(0xFF080D1B)
@@ -208,6 +209,8 @@ private fun FlashForgeApp() {
     var searchFilesCount by remember { mutableStateOf(0) }
     var searchMatchesCount by remember { mutableStateOf(0) }
     var pendingSwfPath by rememberSaveable { mutableStateOf("") }
+    var editorJumpLine by remember { mutableStateOf(0) }
+    var editorJumpNonce by remember { mutableStateOf(0) }
 
     fun reportFailure(t: Throwable) {
         DiagnosticLogger.exception("UI_ACTION_FAILED", t, "projectId=${projectId.take(36)} status=$status")
@@ -478,7 +481,7 @@ private fun FlashForgeApp() {
         }
     }
 
-    fun openSource(path: String) {
+    fun openSource(path: String, line: Int? = null) {
         if (busy) return
         if (dirty) {
             error = "Save or discard the current editor changes before opening another file."
@@ -493,6 +496,8 @@ private fun FlashForgeApp() {
                 savedEditorText = loadedText
                 selectedPath = path
                 dirty = editorText != savedEditorText
+                editorJumpLine = line ?: 0
+                editorJumpNonce++
                 editorReturnTabName = activeTabName.takeIf { it == WorkspaceTab.SEARCH.name } ?: WorkspaceTab.TREE.name
                 activeTabName = WorkspaceTab.EDITOR.name
             } catch (cancelled: CancellationException) {
@@ -564,30 +569,32 @@ private fun FlashForgeApp() {
 
     fun filterSearchResults() {
         if (busy) return
-        if (searchQuery != executedSearchQuery || caseSensitive != executedSearchCaseSensitive) {
-            error = "Run the main Search again because its query or case setting has changed."
-            return
-        }
-        if (projectId.isBlank() || searchResults.isEmpty()) return
+        if (projectId.isBlank() || searchResults.isEmpty() || executedSearchQuery.isBlank()) return
         if (resultFilter.isBlank()) {
             visibleSearchResults = searchResults
             appliedResultFilter = ""
+            expandedSearchPaths = searchDirectoryPaths(searchResults) + expandedSearchPaths
+            status = "${searchMatchesCount} matches across ${searchFilesCount} files · filter cleared"
             return
         }
+        // The filter narrows the EXECUTED search: a line is kept only when it contains both the
+        // executed query and the filter, or when the filter matches the file path. Editing the
+        // main search box afterwards does not invalidate an already-executed result set.
         val paths = searchResults.map { it.path }
         val filterSnapshot = resultFilter
-        val caseSnapshot = caseSensitive
+        val executedQuerySnapshot = executedSearchQuery
+        val executedCaseSnapshot = executedSearchCaseSensitive
         scope.launch {
             busy = true
             try {
                 val narrowed = withContext(Dispatchers.IO) {
-                    localEngine.searchWithinResults(projectId, filterSnapshot, paths, caseSnapshot)
+                    localEngine.searchWithinResults(projectId, filterSnapshot, paths, executedCaseSnapshot, executedQuerySnapshot)
                 }
                 visibleSearchResults = narrowed.results
                 expandedSearchPaths = searchDirectoryPaths(narrowed.results) + expandedSearchPaths
                 preferences.edit().putStringSet("expanded_search_paths_$projectId", HashSet(expandedSearchPaths)).apply()
                 appliedResultFilter = filterSnapshot
-                status = "${narrowed.totalMatches} filter matches across ${narrowed.files} original result files"
+                status = "${narrowed.totalMatches} matches in ${narrowed.files} files · query + filter on the same line (or path match)"
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (t: Throwable) { reportFailure(t) }
@@ -617,8 +624,9 @@ private fun FlashForgeApp() {
         scope.launch {
             busy = true
             try {
+                val filterSnapshot = appliedResultFilter.ifBlank { null }
                 val result = withContext(Dispatchers.IO) {
-                    localEngine.replaceInResults(projectId, appliedQuery, replacementSnapshot, visiblePaths, appliedCaseSensitive)
+                    localEngine.replaceInResults(projectId, appliedQuery, replacementSnapshot, visiblePaths, appliedCaseSensitive, filterSnapshot)
                 }
                 status = "Replaced ${result.replacements} occurrence(s) in ${result.changedFiles} file(s)"
                 val refreshed = withContext(Dispatchers.IO) { localEngine.loadTree(projectId) }
@@ -786,7 +794,7 @@ private fun FlashForgeApp() {
                                     preferences.edit().putStringSet("expanded_tree_paths_$projectId", HashSet(next)).apply()
                                 }
                             },
-                            onOpen = ::openSource,
+                            onOpen = { path -> openSource(path) },
                             listState = treeListState,
                         )
                         WorkspaceTab.SEARCH -> SearchPanel(
@@ -815,7 +823,8 @@ private fun FlashForgeApp() {
                             },
                             showTools = showSearchTools,
                             onToggleTools = { showSearchTools = !showSearchTools },
-                            onOpen = ::openSource,
+                            onOpen = { path -> openSource(path) },
+                            onOpenLine = { path, line -> openSource(path, line) },
                             listState = searchListState,
                         )
                         WorkspaceTab.EDITOR -> EditorPanel(
@@ -823,6 +832,8 @@ private fun FlashForgeApp() {
                             content = editorText,
                             dirty = dirty,
                             findQuery = editorFindQuery,
+                            jumpLine = editorJumpLine,
+                            jumpNonce = editorJumpNonce,
                             onFindQuery = { editorFindQuery = it },
                             onContent = { editorText = it; dirty = it != savedEditorText },
                             onSave = ::saveCurrentFile,
@@ -1076,6 +1087,7 @@ private fun SearchPanel(
     onSearch: () -> Unit,
     onReplace: () -> Unit,
     onOpen: (String) -> Unit,
+    onOpenLine: (String, Int) -> Unit,
     listState: LazyListState,
 ) {
     val resultTree = remember(hits) { buildSearchTree(hits) }
@@ -1109,7 +1121,7 @@ private fun SearchPanel(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     CompactInput(
                         value = resultFilter, onValueChange = onResultFilter,
-                        modifier = Modifier.weight(1f), placeholder = "Filter matched files",
+                        modifier = Modifier.weight(1f), placeholder = "Filter results: line or path",
                         leadingIcon = Icons.Filled.Tune, height = 28.dp,
                     )
                     OutlinedButton(
@@ -1152,7 +1164,7 @@ private fun SearchPanel(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     items(visibleRows, key = { it.node.path }) { row ->
-                        SearchTreeItem(row, expandedPaths, onTogglePath, onOpen)
+                        SearchTreeItem(row, expandedPaths, onTogglePath, onOpen, onOpenLine)
                     }
                 }
             }
@@ -1166,6 +1178,7 @@ private fun SearchTreeItem(
     expandedPaths: Set<String>,
     onToggle: (String) -> Unit,
     onOpen: (String) -> Unit,
+    onOpenLine: (String, Int) -> Unit,
 ) {
     val node = row.node
     val hit = node.hit
@@ -1202,18 +1215,29 @@ private fun SearchTreeItem(
                 Text("Open", color = Mint, fontSize = 8.sp)
             } else Text("${node.children.size}", color = Muted, fontSize = 8.sp)
         }
-        val preview = hit?.previews?.firstOrNull()
-        if (hit != null && preview != null) {
-            Row(
-                Modifier.fillMaxWidth().padding(start = (27 + row.depth * 14).dp, end = 6.dp)
-                    .clip(RoundedCornerShape(5.dp)).background(Color(0xFF091222))
-                    .clickable { onOpen(hit.path) }.padding(horizontal = 6.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("${preview.line}", color = Violet, fontSize = 7.5.sp, fontFamily = FontFamily.Monospace)
-                Spacer(Modifier.width(6.dp))
-                Text(preview.text.substringAfter(": ").replace('\n', ' '), color = Color(0xFFD2DEEF), fontSize = 8.sp,
-                    lineHeight = 11.sp, maxLines = 1, fontFamily = FontFamily.Monospace)
+        if (hit != null) {
+            hit.previews.forEach { preview ->
+                val matchedLineText = preview.text.lineSequence()
+                    .firstOrNull { it.startsWith("› ") }?.substringAfter(": ")
+                    ?: preview.text.substringAfter(": ")
+                Row(
+                    Modifier.fillMaxWidth().padding(start = (27 + row.depth * 14).dp, end = 6.dp)
+                        .clip(RoundedCornerShape(5.dp)).background(Color(0xFF091222))
+                        .clickable { onOpenLine(hit.path, preview.line) }.padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("${preview.line}", color = Violet, fontSize = 7.5.sp, fontFamily = FontFamily.Monospace)
+                    Spacer(Modifier.width(6.dp))
+                    Text(matchedLineText.replace('\n', ' '), color = Color(0xFFD2DEEF), fontSize = 8.sp,
+                        lineHeight = 11.sp, maxLines = 1, fontFamily = FontFamily.Monospace)
+                }
+            }
+            if (hit.count > hit.previews.size) {
+                Text(
+                    "+${hit.count - hit.previews.size} more match(es) in this file",
+                    color = Muted, fontSize = 7.5.sp,
+                    modifier = Modifier.padding(start = (27 + row.depth * 14).dp, top = 1.dp, bottom = 2.dp),
+                )
             }
         }
     }
@@ -1225,6 +1249,8 @@ private fun EditorPanel(
     content: String,
     dirty: Boolean,
     findQuery: String,
+    jumpLine: Int,
+    jumpNonce: Int,
     onFindQuery: (String) -> Unit,
     onContent: (String) -> Unit,
     onSave: () -> Unit,
@@ -1236,6 +1262,10 @@ private fun EditorPanel(
     var editorCaseSensitive by rememberSaveable(path) { mutableStateOf(false) }
     var showReplaceTools by rememberSaveable(path) { mutableStateOf(false) }
     var activeMatchIndex by remember(path) { mutableStateOf(0) }
+    var matches by remember(path) { mutableStateOf(emptyList<TextRange>()) }
+    var lineCount by remember(path) { mutableStateOf(1) }
+    var plainTextMode by remember(path) { mutableStateOf(false) }
+    val syntaxTransformation = remember(path) { As3SyntaxVisualTransformation() }
 
     LaunchedEffect(path, content) {
         if (editorValue.text != content) {
@@ -1244,23 +1274,98 @@ private fun EditorPanel(
         }
     }
 
-    val matches = remember(content, findQuery, editorCaseSensitive) {
-        As3TextOps.findMatches(content, findQuery, editorCaseSensitive)
-            .map { TextRange(it.start, it.end) }
+    // Jump to the search-result line once per open request. The nonce makes repeated opens of
+    // the same file/line re-apply the jump instead of being swallowed as equal effect keys.
+    LaunchedEffect(path, jumpNonce) {
+        if (jumpLine > 0 && editorValue.text.isNotEmpty()) {
+            val starts = As3TextOps.lineStarts(editorValue.text)
+            val offset = starts.getOrElse(jumpLine - 1) { 0 }
+            editorValue = editorValue.copy(selection = TextRange(offset.coerceAtMost(editorValue.text.length)))
+        }
     }
+
+    // The whole highlight pipeline (lexing AND AnnotatedString/span construction) runs on
+    // Dispatchers.Default. Every keystroke cancels the previous pass, so typing never waits;
+    // the field shows plain text until a pass completes (~60 ms debounce). Only the final
+    // cache publish touches the main thread.
+    LaunchedEffect(path, editorValue.text) {
+        val text = editorValue.text
+        if (text.isEmpty()) {
+            syntaxTransformation.update(text, null)
+            lineCount = 1
+            plainTextMode = false
+            return@LaunchedEffect
+        }
+        delay(60)
+        val result = withContext(Dispatchers.Default) {
+            val analysis = As3SyntaxLexer.analyze(text) { !coroutineContext.isActive }
+            if (analysis == null) {
+                Triple(null, As3SyntaxLexer.countLines(text), text.length > As3SyntaxLexer.MAX_HIGHLIGHT_CHARS)
+            } else {
+                val annotated = buildAnnotatedString {
+                    append(text)
+                    analysis.spans.forEach { span ->
+                        addStyle(
+                            SpanStyle(
+                                color = Color(span.argb),
+                                fontWeight = if (span.bold) FontWeight.Bold else FontWeight.Normal,
+                            ),
+                            start = span.start,
+                            end = span.end,
+                        )
+                    }
+                }
+                Triple(annotated, analysis.lineCount, false)
+            }
+        }
+        syntaxTransformation.update(text, result.first)
+        lineCount = result.second
+        plainTextMode = result.third
+    }
+
+    // Find-in-file matches are computed in the background with a natural debounce. The action
+    // handlers below recompute fresh ranges before mutating text, so a stale display list can
+    // never corrupt the document.
+    LaunchedEffect(path, editorValue.text, findQuery, editorCaseSensitive) {
+        if (findQuery.isEmpty()) {
+            matches = emptyList()
+            return@LaunchedEffect
+        }
+        delay(80)
+        val text = editorValue.text
+        val query = findQuery
+        val case = editorCaseSensitive
+        matches = withContext(Dispatchers.Default) {
+            As3TextOps.findMatches(text, query, case).map { TextRange(it.start, it.end) }
+        }
+    }
+
     val safeMatchIndex = if (matches.isEmpty()) 0 else activeMatchIndex.coerceIn(0, matches.lastIndex)
     val currentMatch = matches.getOrNull(safeMatchIndex)
 
+    fun freshMatches(): List<TextRange> =
+        As3TextOps.findMatches(editorValue.text, findQuery, editorCaseSensitive).map { TextRange(it.start, it.end) }
+
     fun selectMatch(index: Int) {
-        if (matches.isEmpty()) return
-        val normalized = ((index % matches.size) + matches.size) % matches.size
+        val fresh = freshMatches()
+        if (fresh.isEmpty()) {
+            matches = emptyList()
+            return
+        }
+        val normalized = ((index % fresh.size) + fresh.size) % fresh.size
+        matches = fresh
         activeMatchIndex = normalized
-        editorValue = editorValue.copy(selection = matches[normalized])
+        editorValue = editorValue.copy(selection = fresh[normalized])
     }
 
     fun replaceCurrent() {
-        val range = currentMatch ?: return
-        val updated = As3TextOps.replaceOne(content, As3TextMatch(range.start, range.end), replacement)
+        val fresh = freshMatches()
+        if (fresh.isEmpty()) {
+            matches = emptyList()
+            return
+        }
+        val range = fresh[safeMatchIndex.coerceIn(0, fresh.lastIndex)]
+        val updated = As3TextOps.replaceOne(editorValue.text, As3TextMatch(range.start, range.end), replacement)
         val cursor = (range.start + replacement.length).coerceAtMost(updated.length)
         editorValue = TextFieldValue(updated, selection = TextRange(cursor))
         onContent(updated)
@@ -1268,8 +1373,12 @@ private fun EditorPanel(
     }
 
     fun replaceAllInFile() {
-        if (matches.isEmpty()) return
-        val updated = As3TextOps.replaceAll(content, matches.map { As3TextMatch(it.start, it.end) }, replacement)
+        if (findQuery.isEmpty()) return
+        val (updated, count) = As3TextOps.replaceAllCounted(editorValue.text, findQuery, replacement, editorCaseSensitive)
+        if (count == 0) {
+            matches = emptyList()
+            return
+        }
         editorValue = TextFieldValue(updated)
         activeMatchIndex = 0
         onContent(updated)
@@ -1338,7 +1447,7 @@ private fun EditorPanel(
                 SyntaxLegendDot(Color(0xFFC8F28B), "string")
                 SyntaxLegendDot(Color(0xFF86A2BC), "comment")
                 Spacer(Modifier.weight(1f))
-                Text("${content.lines().size} lines · UTF-8", color = Muted, fontSize = 8.sp)
+                Text("$lineCount lines · UTF-8" + if (plainTextMode) " · plain" else "", color = Muted, fontSize = 8.sp)
             }
             Surface(
                 Modifier.weight(1f).fillMaxWidth(), color = Color(0xFF070F1D),
@@ -1354,7 +1463,7 @@ private fun EditorPanel(
                         fontSize = 11.sp, lineHeight = 16.sp,
                     ),
                     cursorBrush = Brush.verticalGradient(listOf(Cyan, Violet)),
-                    visualTransformation = remember { As3SyntaxVisualTransformation() },
+                    visualTransformation = syntaxTransformation,
                     decorationBox = { inner ->
                         Box {
                             if (editorValue.text.isEmpty()) Text(
@@ -1444,122 +1553,38 @@ private fun CompactInput(
     }
 }
 
-/** AS3-aware lexer for editor spans. It preserves a strict 1:1 offset mapping. */
+/**
+ * O(1) visual transformation for the editor. The heavy AS3 lexing AND span building
+ * happen on Dispatchers.Default (see EditorPanel); the finished AnnotatedString is
+ * cached for the exact text it was computed from. While newer text is being typed,
+ * filter() returns the plain text immediately instead of blocking the main thread.
+ *
+ * The cache is Compose snapshot state, so when a background pass publishes a new
+ * highlighted string the text field re-runs filter() and picks it up automatically.
+ * Offset mapping stays strictly 1:1: highlighting never changes the text.
+ */
 private class As3SyntaxVisualTransformation : VisualTransformation {
-    private val keywords = setOf(
-        "package", "import", "class", "interface", "extends", "implements", "function", "var", "const",
-        "public", "private", "protected", "internal", "static", "override", "final", "dynamic", "native",
-        "get", "set", "return", "if", "else", "switch", "case", "default", "for", "each", "while",
-        "do", "break", "continue", "try", "catch", "finally", "throw", "new", "delete", "typeof", "is",
-        "as", "in", "instanceof", "include", "use", "namespace", "with", "super", "this", "void",
-        "arguments", "rest", "param", "prototype", "override", "CONFIG",
-    )
-    private val types = setOf(
-        "String", "Boolean", "int", "uint", "Number", "Object", "Array", "Vector", "XML", "XMLList",
-        "Date", "Class", "RegExp", "Function", "ByteArray", "Error", "Namespace", "QName", "Dictionary",
-        "MovieClip", "Sprite", "DisplayObject", "Event", "MouseEvent", "KeyboardEvent",
-    )
-    private val constants = setOf("true", "false", "null", "undefined", "NaN", "Infinity")
-    private val metadata = setOf(
-        "Bindable", "Embed", "Event", "DefaultProperty", "ArrayElementType", "RemoteClass", "Transient",
-        "Inspectable", "SkinPart", "PostConstruct", "PreDestroy", "Inject", "Resource", "SWF",
-    )
+    private class Cache(val source: String, val result: TransformedText)
+
+    private var cache by mutableStateOf<Cache?>(null)
+
+    fun update(source: String, highlighted: AnnotatedString?) {
+        cache = if (highlighted == null) null else Cache(source, TransformedText(highlighted, OffsetMapping.Identity))
+    }
 
     override fun filter(text: AnnotatedString): TransformedText {
-        val source = text.text
-        val result = buildAnnotatedString {
-            var i = 0
-            var inMetadata = false
-            var expectedIdentifier = ""
-
-            fun appendStyled(end: Int, color: Color, bold: Boolean = false) {
-                if (end <= i) return
-                pushStyle(SpanStyle(color = color, fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal))
-                append(source.substring(i, end))
-                pop()
-                i = end
-            }
-            fun isIdentifierStart(c: Char) = c == '_' || c == '$' || c.isLetter()
-            fun isIdentifierPart(c: Char) = isIdentifierStart(c) || c.isDigit()
-            fun startsMetadataAnnotation(offset: Int): Boolean {
-                var cursor = offset + 1
-                while (cursor < source.length && source[cursor].isWhitespace()) cursor++
-                if (cursor >= source.length || !isIdentifierStart(source[cursor])) return false
-                val start = cursor++
-                while (cursor < source.length && isIdentifierPart(source[cursor])) cursor++
-                return source.substring(start, cursor) in metadata
-            }
-
-            while (i < source.length) {
-                val start = i
-                val c = source[i]
-                if (c == '/' && source.getOrNull(i + 1) == '/') {
-                    var end = i + 2
-                    while (end < source.length && source[end] != '\n') end++
-                    appendStyled(end, Color(0xFF86A2BC))
-                } else if (c == '/' && source.getOrNull(i + 1) == '*') {
-                    var end = i + 2
-                    while (end + 1 < source.length && !(source[end] == '*' && source[end + 1] == '/')) end++
-                    end = if (end + 1 < source.length) end + 2 else source.length
-                    appendStyled(end, Color(0xFF86A2BC))
-                } else if (c == '\'' || c == '"') {
-                    val quote = c
-                    var end = i + 1
-                    var escaped = false
-                    while (end < source.length) {
-                        val current = source[end++]
-                        if (escaped) escaped = false
-                        else if (current == '\\') escaped = true
-                        else if (current == quote) break
-                    }
-                    appendStyled(end, Color(0xFFC8F28B))
-                } else if (c.isDigit()) {
-                    var end = i + 1
-                    while (end < source.length) {
-                        val current = source[end]
-                        if (current.isLetterOrDigit() || current == '.' || current == '_') end++ else break
-                    }
-                    appendStyled(end, Color(0xFFFFC66D))
-                } else if (isIdentifierStart(c)) {
-                    var end = i + 1
-                    while (end < source.length && isIdentifierPart(source[end])) end++
-                    val token = source.substring(i, end)
-                    var lookahead = end
-                    while (lookahead < source.length && source[lookahead].isWhitespace()) lookahead++
-                    val next = source.getOrNull(lookahead)
-                    val color = when {
-                        inMetadata || token in metadata -> Color(0xFFFFD27A)
-                        expectedIdentifier == "type" -> Color(0xFF75E6F3)
-                        expectedIdentifier == "function" -> Color(0xFF8CCBFF)
-                        token in keywords -> Color(0xFFD7AEFF)
-                        token in types -> Color(0xFF75E6F3)
-                        token in constants -> Color(0xFFFF9BC9)
-                        next == '(' -> Color(0xFF8CCBFF)
-                        else -> Color(0xFFDDE8F7)
-                    }
-                    appendStyled(end, color, token in keywords || expectedIdentifier.isNotBlank())
-                    expectedIdentifier = when (token) {
-                        "class", "interface", "extends", "implements", "new", "is", "as", "catch" -> "type"
-                        "function" -> "function"
-                        else -> ""
-                    }
-                } else {
-                    append(source[start])
-                    i++
-                    when (c) {
-                        '[' -> inMetadata = startsMetadataAnnotation(start)
-                        ']' -> inMetadata = false
-                        ':' -> expectedIdentifier = "type"
-                        else -> if (!c.isWhitespace()) {
-                            if (c != '<' && c != ',' && c != '.') expectedIdentifier = ""
-                        }
-                    }
-                }
-            }
+        val snapshot = cache
+        val candidate = text.text
+        if (snapshot != null &&
+            (snapshot.source === candidate ||
+                (snapshot.source.length == candidate.length && snapshot.source == candidate))
+        ) {
+            return snapshot.result
         }
-        return TransformedText(result, OffsetMapping.Identity)
+        return TransformedText(text, OffsetMapping.Identity)
     }
 }
+
 
 @Composable
 private fun BuildPanel(

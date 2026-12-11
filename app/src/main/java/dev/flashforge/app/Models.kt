@@ -1,5 +1,34 @@
 package dev.flashforge.app
 
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.Saver
+
+/**
+ * Editor text lives in a stable state holder so typing invalidates the editor and draft-save
+ * sidecar, not the entire workspace screen. The parent only observes its separate dirty flag.
+ */
+@Stable
+class EditorTextState(initialText: String = "") {
+    var text: String by mutableStateOf(initialText)
+        private set
+
+    fun update(value: String) {
+        text = value
+    }
+
+    companion object {
+        /** Retains lightweight text inputs across Activity recreation without lifting them to root reads. */
+        val Saver: Saver<EditorTextState, String> = Saver(
+            save = { it.text },
+            restore = { EditorTextState(it) },
+        )
+    }
+}
+
+
 data class TreeNode(
     val name: String,
     val path: String,

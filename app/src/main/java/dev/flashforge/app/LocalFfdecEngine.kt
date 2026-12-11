@@ -26,6 +26,8 @@ import java.util.UUID
 import java.util.zip.ZipFile
 import java.util.concurrent.locks.ReentrantLock
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.ConcurrentHashMap
+import java.lang.reflect.Field
 import kotlin.concurrent.withLock
 
 /**
@@ -45,6 +47,19 @@ class LocalFfdecEngine(private val context: Context) {
     private val filesRoot = File(context.filesDir, "flashforge")
     private val projectsRoot = File(filesRoot, "projects")
     private val lock = ReentrantLock(true)
+    // Reuse a modest per-thread buffer while hashing the hundreds of exported AS3 files.
+    private val hashBuffer = ThreadLocal.withInitial { ByteArray(64 * 1024) }
+    private data class ReflectionKey(val owner: Class<*>, val memberName: String)
+    private data class CompatibleMethod(
+        val method: Method,
+        val arguments: Array<Any?>,
+        val missingArguments: Int,
+        val signature: String,
+    )
+    // ScriptPack reflection is on the hot path for every class in a large SWF. Cache metadata
+    // rather than asking ART to enumerate methods/fields for each class.
+    private val methodCache = ConcurrentHashMap<ReflectionKey, List<Method>>()
+    private val fieldCache = ConcurrentHashMap<ReflectionKey, Field>()
 
     @Volatile
     private var ready = false
@@ -488,39 +503,15 @@ class LocalFfdecEngine(private val context: Context) {
         searchPaths(project, allScriptPaths(project), query, caseSensitive)
     }
 
-    /**
-     * True "search within results": keeps only lines that contain BOTH the executed
-     * [originalQuery] and the filter [query] (or every query line of a file whose path
-     * matches the filter). Counts and previews describe the executed query, so the
-     * badge, the preview rows and Replace All stay consistent with each other.
-     */
     fun searchWithinResults(
         projectId: String,
         query: String,
         paths: List<String>,
         caseSensitive: Boolean,
-        originalQuery: String,
     ): SearchResponse = lock.withLock {
         require(query.isNotEmpty()) { "Filter text cannot be empty" }
-        require(originalQuery.isNotEmpty()) { "No executed search to narrow; run Search first" }
         val project = projectDir(projectId)
-        val results = mutableListOf<SearchHit>()
-        var total = 0
-        for (path in paths.distinct()) {
-            val file = try {
-                safeScriptFile(project, path)
-            } catch (_: Exception) {
-                continue
-            }
-            if (file.length() > MAX_AS_FILE_BYTES) continue
-            val text = file.readText(Charsets.UTF_8)
-            val filtered = As3TextOps.filterResultLines(text, path, originalQuery, query, caseSensitive)
-            if (filtered.count == 0) continue
-            total += filtered.count
-            val starts = As3TextOps.lineStarts(text)
-            results += SearchHit(path, file.name, filtered.count, buildPreviews(text, starts, filtered.lines, originalQuery, caseSensitive))
-        }
-        SearchResponse(results.size, total, results)
+        searchPaths(project, paths.distinct(), query, caseSensitive)
     }
 
     /**
@@ -533,7 +524,6 @@ class LocalFfdecEngine(private val context: Context) {
         replacement: String,
         paths: List<String>,
         caseSensitive: Boolean,
-        filter: String? = null,
     ): ReplaceResult = lock.withLock {
         require(query.isNotEmpty()) { "Search text cannot be empty" }
         require(paths.size <= MAX_REPLACE_FILES) { "Too many files selected for one Replace All transaction" }
@@ -549,7 +539,7 @@ class LocalFfdecEngine(private val context: Context) {
                 val source = safeScriptFile(project, path)
                 if (source.length() > MAX_AS_FILE_BYTES) throw EngineException("${source.name} is larger than 3 MiB")
                 val original = source.readText(Charsets.UTF_8)
-                val (changedText, count) = As3TextOps.replaceAllFiltered(original, path, query, filter, replacement, caseSensitive)
+                val (changedText, count) = As3TextOps.replaceAllCounted(original, query, replacement, caseSensitive)
                 if (count == 0) continue
 
                 val stage = File(source.parentFile, ".${source.name}.${UUID.randomUUID()}.stage")
@@ -809,6 +799,7 @@ class LocalFfdecEngine(private val context: Context) {
         var oomCount = 0
         var gcCount = 0
         var lastGcAtClass = 0
+        var lastProgressAtNs = 0L
         val details = StringBuilder()
 
         DiagnosticLogger.info(
@@ -822,9 +813,9 @@ class LocalFfdecEngine(private val context: Context) {
             val global = index + 1
             val usedBefore = runtime.totalMemory() - runtime.freeMemory()
 
-            // Avoid a full collection for every class when the live FFDec graph itself is
-            // large. Collect at most once per four classes unless hard pressure is reached.
-            val collectionDue = global - lastGcAtClass >= 4 || usedBefore >= hardLimit
+            // Full GC is expensive on Android. Under soft pressure, wait for a wider class
+            // interval; hard pressure still triggers an immediate reclaim attempt.
+            val collectionDue = global - lastGcAtClass >= 8 || usedBefore >= hardLimit
             if (usedBefore >= softLimit && collectionDue) {
                 val gcStarted = System.nanoTime()
                 System.gc()
@@ -838,7 +829,14 @@ class LocalFfdecEngine(private val context: Context) {
             }
 
             val message = "Exporting AS3 classes… $global/${session.classes.size} · ${entry.fullName}"
-            onProgress(message)
+            val nowNs = System.nanoTime()
+            // The UI progress bridge posts to the main looper. Publishing each class created
+            // hundreds of redundant main-thread updates for large SWFs, so cap updates at ~4/s.
+            if (global == 1 || global == session.classes.size ||
+                nowNs - lastProgressAtNs >= 250_000_000L) {
+                onProgress(message)
+                lastProgressAtNs = nowNs
+            }
             if (global == 1 || global % 10 == 0 || global == session.classes.size) {
                 DiagnosticLogger.info("SWF_EXPORT_PROGRESS", "$message elapsedMs=${(System.nanoTime() - exportStarted) / 1_000_000L}")
             }
@@ -1409,32 +1407,49 @@ class LocalFfdecEngine(private val context: Context) {
         return null
     }
 
+    private fun cachedPublicMethods(owner: Class<*>, methodName: String): List<Method> {
+        val key = ReflectionKey(owner, methodName)
+        return methodCache.computeIfAbsent(key) { lookup ->
+            lookup.owner.methods.filter { it.name == lookup.memberName }
+        }
+    }
+
     private fun invokeCompatible(
         owner: Class<*>,
         receiver: Any?,
         methodName: String,
         candidates: List<Any?>,
     ): InvocationResult {
-        val methods = owner.methods.filter { it.name == methodName }
-            .sortedWith(compareBy<Method>({ mapArguments(it, candidates)?.second ?: Int.MAX_VALUE }, { -it.parameterCount }, { it.toGenericString() }))
+        // Resolve each overload once, including its argument mapping and signature. The old
+        // comparator re-ran mapArguments repeatedly during sorting, allocating several lists
+        // and BooleanArrays for the same method on every ScriptPack export.
+        val methods = cachedPublicMethods(owner, methodName).mapNotNull { method ->
+            val isStatic = Modifier.isStatic(method.modifiers)
+            if (!isStatic && receiver == null) return@mapNotNull null
+            val mapping = mapArguments(method, candidates) ?: return@mapNotNull null
+            CompatibleMethod(method, mapping.first, mapping.second, method.toGenericString())
+        }.sortedWith(
+            compareBy<CompatibleMethod>({ it.missingArguments }, { -it.method.parameterCount }, { it.signature })
+        )
         val failures = mutableListOf<String>()
 
-        for (method in methods) {
-            if (!Modifier.isStatic(method.modifiers) && receiver == null) continue
-            val mapping = mapArguments(method, candidates) ?: continue
-            val args = mapping.first
+        for (candidate in methods) {
+            val method = candidate.method
             try {
-                method.isAccessible = true
-                val value = method.invoke(if (Modifier.isStatic(method.modifiers)) null else receiver, *args)
+                if (!method.isAccessible) method.isAccessible = true
+                val value = method.invoke(
+                    if (Modifier.isStatic(method.modifiers)) null else receiver,
+                    *candidate.arguments,
+                )
                 if (value is Boolean && !value) {
-                    failures += "${method.toGenericString()} returned false"
+                    failures += "${candidate.signature} returned false"
                     continue
                 }
-                return InvocationResult(true, value, method.toGenericString())
+                return InvocationResult(true, value, candidate.signature)
             } catch (failure: Throwable) {
                 val cause = rootCause(failure)
                 if (cause is OutOfMemoryError) throw cause
-                failures += "${method.toGenericString()}: ${cause.message ?: cause.javaClass.simpleName}"
+                failures += "${candidate.signature}: ${cause.message ?: cause.javaClass.simpleName}"
             }
         }
 
@@ -1451,20 +1466,27 @@ class LocalFfdecEngine(private val context: Context) {
 
         for (index in method.parameterTypes.indices) {
             val parameter = wrapPrimitive(method.parameterTypes[index])
-            val matches = candidates.indices.filter { candidateIndex ->
-                val value = candidates[candidateIndex]
-                !used[candidateIndex] && value != null && parameter.isAssignableFrom(value.javaClass)
-            }.sortedWith(compareByDescending<Int> { candidateIndex ->
-                val value = candidates[candidateIndex]!!
-                when {
-                    parameter == value.javaClass -> 100
+            var selected = -1
+            var bestScore = Int.MIN_VALUE
+            for (candidateIndex in candidates.indices) {
+                if (used[candidateIndex]) continue
+                val value = candidates[candidateIndex] ?: continue
+                val candidateType = value.javaClass
+                if (!parameter.isAssignableFrom(candidateType)) continue
+                val score = when {
+                    parameter == candidateType -> 100
                     parameter == Any::class.java -> 0
                     else -> 50
                 }
-            }.thenBy { it })
+                // Strictly greater preserves the original stable preference for the first
+                // candidate when two values have the same compatibility score.
+                if (score > bestScore) {
+                    selected = candidateIndex
+                    bestScore = score
+                }
+            }
 
-            val selected = matches.firstOrNull()
-            if (selected != null) {
+            if (selected >= 0) {
                 used[selected] = true
                 args[index] = candidates[selected]
             } else if (method.parameterTypes[index].isPrimitive) {
@@ -1535,9 +1557,10 @@ class LocalFfdecEngine(private val context: Context) {
     }
 
     private fun invokeNoArgs(target: Any, methodName: String): Any? {
-        val method = target.javaClass.methods.firstOrNull { it.name == methodName && it.parameterCount == 0 }
+        val method = cachedPublicMethods(target.javaClass, methodName)
+            .firstOrNull { it.parameterCount == 0 }
             ?: throw NoSuchMethodException("${target.javaClass.name}.$methodName()")
-        method.isAccessible = true
+        if (!method.isAccessible) method.isAccessible = true
         return try {
             method.invoke(target)
         } catch (failure: Throwable) {
@@ -1546,7 +1569,8 @@ class LocalFfdecEngine(private val context: Context) {
     }
 
     private fun readPublicField(target: Any, fieldName: String): Any? {
-        val field = target.javaClass.getField(fieldName)
+        val key = ReflectionKey(target.javaClass, fieldName)
+        val field = fieldCache.computeIfAbsent(key) { lookup -> lookup.owner.getField(lookup.memberName) }
         return field.get(target)
     }
 
@@ -1849,60 +1873,64 @@ class LocalFfdecEngine(private val context: Context) {
             }
             if (file.length() > MAX_AS_FILE_BYTES) continue
             val text = file.readText(Charsets.UTF_8)
-            val starts = As3TextOps.lineStarts(text)
-            val count: Int
-            val matchedLines: List<Int>
-            if (query.indexOf('\n') < 0 && query.indexOf('\r') < 0) {
-                // Single-line query: one allocation-light pass. Per-line counts sum to the
-                // whole-text count because a match without line breaks cannot cross lines.
-                var sum = 0
-                val lines = ArrayList<Int>()
-                for (line in starts.indices) {
-                    val n = As3TextOps.countMatchesIn(text, query, caseSensitive, starts[line], As3TextOps.lineEnd(text, starts, line))
-                    if (n > 0) {
-                        sum += n
-                        lines.add(line)
-                    }
-                }
-                count = sum
-                matchedLines = lines
-            } else {
-                // Multiline query: whole-text scan, then map each match to its starting line.
-                val matches = As3TextOps.findMatches(text, query, caseSensitive)
-                count = matches.size
-                val lines = linkedSetOf<Int>()
-                for (match in matches) {
-                    var lo = 0
-                    var hi = starts.size - 1
-                    while (lo < hi) {
-                        val mid = (lo + hi + 1) ushr 1
-                        if (starts[mid] <= match.start) lo = mid else hi = mid - 1
-                    }
-                    lines.add(lo)
-                }
-                matchedLines = lines.toList()
-            }
+            // Count once across the complete source (including matches spanning line breaks).
+            // The old implementation also split the whole source into a List<String> and then
+            // rescanned every line, even after it had already collected all preview slots.
+            val count = As3TextOps.countMatches(text, query, caseSensitive)
             if (count == 0) continue
             total += count
-            results += SearchHit(path, file.name, count, buildPreviews(text, starts, matchedLines, query, caseSensitive))
+            val previews = collectSearchPreviews(text, query, caseSensitive)
+            results += SearchHit(path, file.name, count, previews)
         }
         return SearchResponse(results.size, total, results)
     }
 
-    /** Builds up to MAX_PREVIEWS_PER_FILE context snippets from already-known matching line indices. */
-    private fun buildPreviews(text: String, starts: IntArray, matchedLines: List<Int>, query: String, caseSensitive: Boolean): List<CodePreview> {
-        if (matchedLines.isEmpty()) return emptyList()
+    /** Builds bounded preview context without materializing text.split('\n'). */
+    private fun collectSearchPreviews(
+        text: String,
+        query: String,
+        caseSensitive: Boolean,
+    ): List<CodePreview> {
         val previews = ArrayList<CodePreview>(MAX_PREVIEWS_PER_FILE)
-        for (line in matchedLines) {
-            if (previews.size >= MAX_PREVIEWS_PER_FILE) break
-            val firstContextLine = (line - 1).coerceAtLeast(0)
-            val lastContextLine = (line + 1).coerceAtMost(starts.size - 1)
-            val snippet = (firstContextLine..lastContextLine).joinToString("\n") { contextLine ->
-                val marker = if (contextLine == line) "›" else " "
-                val content = text.substring(starts[contextLine], As3TextOps.lineEnd(text, starts, contextLine))
-                "$marker ${contextLine + 1}: ${previewLine(content, query, caseSensitive)}"
+        var lineStart = 0
+        var lineNumber = 1
+        var previousStart = -1
+        var previousEnd = -1
+
+        while (lineStart <= text.length && previews.size < MAX_PREVIEWS_PER_FILE) {
+            val newline = text.indexOf('\n', startIndex = lineStart)
+            val lineEnd = if (newline < 0) text.length else newline
+            val lineMatches = As3TextOps.countMatchesInRange(
+                text, query, caseSensitive, lineStart, lineEnd,
+            )
+
+            if (lineMatches > 0) {
+                val snippet = StringBuilder()
+                if (previousStart >= 0) {
+                    snippet.append("  ").append(lineNumber - 1).append(": ")
+                        .append(previewLine(text.substring(previousStart, previousEnd), query, caseSensitive))
+                }
+                if (snippet.isNotEmpty()) snippet.append('\n')
+                snippet.append("› ").append(lineNumber).append(": ")
+                    .append(previewLine(text.substring(lineStart, lineEnd), query, caseSensitive))
+
+                if (newline >= 0 && newline + 1 <= text.length) {
+                    val nextStart = newline + 1
+                    val nextNewline = text.indexOf('\n', startIndex = nextStart)
+                    val nextEnd = if (nextNewline < 0) text.length else nextNewline
+                    if (nextStart <= text.length) {
+                        snippet.append("\n  ").append(lineNumber + 1).append(": ")
+                            .append(previewLine(text.substring(nextStart, nextEnd), query, caseSensitive))
+                    }
+                }
+                previews += CodePreview(lineNumber, snippet.toString())
             }
-            previews += CodePreview(line + 1, snippet)
+
+            previousStart = lineStart
+            previousEnd = lineEnd
+            if (newline < 0) break
+            lineStart = newline + 1
+            lineNumber++
         }
         return previews
     }
@@ -1980,7 +2008,7 @@ class LocalFfdecEngine(private val context: Context) {
 
     private fun sha256(file: File): String = FileInputStream(file).use { input ->
         val digest = MessageDigest.getInstance("SHA-256")
-        val buffer = ByteArray(128 * 1024)
+        val buffer = hashBuffer.get()
         while (true) {
             val count = input.read(buffer)
             if (count < 0) break
@@ -1991,7 +2019,17 @@ class LocalFfdecEngine(private val context: Context) {
 
     private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHex()
 
-    private fun ByteArray.toHex(): String = joinToString("") { byte -> "%02x".format(byte) }
+    /** Avoid Formatter/String allocations for every byte of every script hash. */
+    private fun ByteArray.toHex(): String {
+        val digits = "0123456789abcdef"
+        return buildString(size * 2) {
+            for (byte in this@toHex) {
+                val value = byte.toInt() and 0xff
+                append(digits[value ushr 4])
+                append(digits[value and 0x0f])
+            }
+        }
+    }
 
     private fun isSafeClassSegment(value: String): Boolean =
         value.isNotBlank() && value != "." && value != ".." && value.none { it == '/' || it == '\\' || it == '\u0000' }

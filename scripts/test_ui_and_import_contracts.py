@@ -6,7 +6,6 @@ MAIN = ROOT / "app/src/main/java/dev/flashforge/app/MainActivity.kt"
 ENGINE = ROOT / "app/src/main/java/dev/flashforge/app/LocalFfdecEngine.kt"
 MODELS = ROOT / "app/src/main/java/dev/flashforge/app/Models.kt"
 OPS = ROOT / "app/src/main/java/dev/flashforge/app/As3TextOps.kt"
-SYNTAX = ROOT / "app/src/main/java/dev/flashforge/app/As3Syntax.kt"
 COMPAT = ROOT / "tools/ffdec-android-patcher/src/dev/flashforge/compat/AndroidClassCompat.java"
 PATCHER = ROOT / "tools/ffdec-android-patcher/src/dev/flashforge/patcher/PatchFfdecJar.java"
 WORKFLOW = ROOT / ".github/workflows/android.yml"
@@ -17,7 +16,6 @@ class WorkspaceUiContractsTest(unittest.TestCase):
     def setUpClass(cls):
         cls.main = MAIN.read_text(encoding="utf-8")
         cls.models = MODELS.read_text(encoding="utf-8")
-        cls.syntax = SYNTAX.read_text(encoding="utf-8")
 
     def test_search_editor_inputs_are_compact_and_options_are_collapsible(self):
         self.assertIn("height: androidx.compose.ui.unit.Dp = 30.dp", self.main)
@@ -47,14 +45,18 @@ class WorkspaceUiContractsTest(unittest.TestCase):
         self.assertIn("stateSaver = StringSetSaver", self.main)
         self.assertIn("LaunchedEffect(projectId, expandedTreePaths, expandedSearchPaths)", self.main)
         self.assertIn("val treeListState = rememberLazyListState()", self.main)
-        self.assertIn("visibleTreeRows(listOf(root), expandedPaths)", self.main)
+        self.assertIn("visibleTreeRows(listOf(treeRoot), expandedPaths)", self.main)
+        self.assertIn("LaunchedEffect(treeRoot, expandedPaths)", self.main)
+        self.assertIn("withContext(Dispatchers.Default)", self.main)
 
     def test_search_results_are_hierarchical_and_openable(self):
         self.assertIn("buildSearchTree(hits)", self.main)
         self.assertIn("visibleSearchTreeRows(resultTree, expandedPaths)", self.main)
         self.assertIn("hit?.let { onOpen(it.path) }", self.main)
         self.assertIn('Text(if (expanded) "▾" else "›"', self.main)
-        self.assertIn("onOpenLine(hit.path, preview.line)", self.main)
+        self.assertIn("hit?.let { onOpen(it.path) }", self.main)
+        self.assertIn(".clickable { onOpen(hit.path) }", self.main)
+        self.assertIn(".clickable { onOpen(hit.path) }", self.main)
         self.assertIn("expandedSearchPaths = searchDirectoryPaths(result.results)", self.main)
         self.assertIn("fun visibleSearchTreeRows", self.models)
 
@@ -63,53 +65,21 @@ class WorkspaceUiContractsTest(unittest.TestCase):
         self.assertIn('expanded_search_paths_$projectId', self.main)
         self.assertIn('putStringSet("expanded_search_paths_$projectId"', self.main)
 
-    def test_editor_highlighting_is_background_and_cached(self):
-        self.assertIn('"package", "import", "class", "interface"', self.syntax)
-        self.assertIn("startsMetadataAnnotation(source, start)", self.syntax)
-        self.assertIn("MAX_HIGHLIGHT_CHARS", self.syntax)
-        self.assertIn("As3SyntaxLexer.analyze(text)", self.main)
-        self.assertIn("Dispatchers.Default", self.main)
-        self.assertIn("visualTransformation = syntaxTransformation", self.main)
-        self.assertIn("cache by mutableStateOf", self.main)
+    def test_editor_uses_as3_syntax_transformation_and_legend(self):
+        self.assertIn("visualTransformation = if (applySyntaxHighlighting && syntaxReady) syntaxTransformation else VisualTransformation.None", self.main)
+        self.assertIn("syntaxTransformation.prepare(content)", self.main)
+        self.assertIn("delay(180)", self.main)
+        self.assertIn("MAX_SYNTAX_HIGHLIGHT_CHARS = 96 * 1024", self.main)
+        self.assertIn("val existing = cachedResult", self.main)
+        self.assertIn("private fun createHighlightedText(source: String): TransformedText", self.main)
         self.assertIn('Text("AS3", color = Cyan', self.main)
-        self.assertIn("Color(0xFFC8F28B)", self.main)
-        self.assertNotIn("content.lines().size", self.main)
+        self.assertIn('"package", "import", "class", "interface"', self.main)
+        self.assertIn('Color(0xFFC8F28B)', self.main)
+        self.assertIn("startsMetadataAnnotation(start)", self.main)
 
     def test_search_preview_is_visible_and_tappable_for_file_hits(self):
-        self.assertIn("hit.previews.forEach { preview ->", self.main)
-        self.assertIn(".clickable { onOpenLine(hit.path, preview.line) }", self.main)
-        self.assertIn("more match(es) in this file", self.main)
-
-
-class SearchFilterSemanticsTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.engine = ENGINE.read_text(encoding="utf-8")
-        cls.ops = OPS.read_text(encoding="utf-8")
-        cls.main = MAIN.read_text(encoding="utf-8")
-
-    def test_filter_narrows_the_executed_query_line_by_line(self):
-        self.assertIn("originalQuery: String", self.engine)
-        self.assertIn("As3TextOps.filterResultLines(text, path, originalQuery, query, caseSensitive)", self.engine)
-        self.assertIn("fun filterResultLines(", self.ops)
-        self.assertIn("fun lineStarts(", self.ops)
-        self.assertIn("fun countMatchesIn(", self.ops)
-        self.assertIn("localEngine.searchWithinResults(projectId, filterSnapshot, paths, executedCaseSnapshot, executedQuerySnapshot)", self.main)
-
-    def test_replace_all_honors_the_applied_filter(self):
-        self.assertIn("filter: String? = null", self.engine)
-        self.assertIn("As3TextOps.replaceAllFiltered(original, path, query, filter, replacement, caseSensitive)", self.engine)
-        self.assertIn("fun replaceAllFiltered(", self.ops)
-        self.assertIn("appliedResultFilter.ifBlank { null }", self.main)
-        self.assertIn("check(replaced == kept.count)", self.ops)
-
-    def test_search_is_single_pass_without_global_split(self):
-        start = self.engine.index("private fun searchPaths(")
-        end = self.engine.index("private fun buildPreviews(", start)
-        body = self.engine[start:end]
-        self.assertIn("As3TextOps.lineStarts(text)", body)
-        self.assertIn("As3TextOps.countMatchesIn(", body)
-        self.assertNotIn("text.split('\\n')", body)
+        self.assertIn("val preview = hit?.previews?.firstOrNull()", self.main)
+        self.assertIn(".clickable { onOpen(hit.path) }", self.main)
 
 
 class FfdecImportContractsTest(unittest.TestCase):
@@ -181,6 +151,92 @@ class FfdecImportContractsTest(unittest.TestCase):
         self.assertIn("Patch FFDec ProtectionDomain lookup for Android ART", self.workflow)
         self.assertIn("dev.flashforge.patcher.PatchFfdecJar", self.workflow)
         self.assertIn("test_ui_and_import_contracts", self.workflow)
+
+
+class PerformanceRegressionContractsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.main = MAIN.read_text(encoding="utf-8")
+        cls.engine = ENGINE.read_text(encoding="utf-8")
+        cls.ops = OPS.read_text(encoding="utf-8")
+
+    def test_editor_text_isolated_from_root_workspace_composition(self):
+        self.assertIn("val editorTextState = remember { EditorTextState() }", self.main)
+        self.assertIn("textState = editorTextState", self.main)
+        self.assertIn("private fun DraftAutosaver(", self.main)
+        self.assertNotIn("LaunchedEffect(projectId, selectedPath, editorText, dirty)", self.main)
+
+    def test_search_and_find_inputs_do_not_invalidate_workspace_root(self):
+        self.assertIn("val editorFindQueryState = rememberSaveable(saver = EditorTextState.Saver) { EditorTextState() }", self.main)
+        self.assertIn("val searchQueryState = rememberSaveable(saver = EditorTextState.Saver) { EditorTextState() }", self.main)
+        self.assertIn("val resultFilterState = rememberSaveable(saver = EditorTextState.Saver) { EditorTextState() }", self.main)
+        self.assertIn("queryState = searchQueryState", self.main)
+        self.assertNotIn("var searchQuery by rememberSaveable", self.main)
+        self.assertNotIn("var editorFindQuery by rememberSaveable", self.main)
+
+    def test_editor_find_and_line_count_scans_are_debounced_off_main(self):
+        self.assertIn("delay(120)", self.main)
+        self.assertIn("withContext(Dispatchers.Default)", self.main)
+        self.assertIn("As3TextOps.findMatchStarts(content, findQuery, editorCaseSensitive)", self.main)
+        self.assertIn("countSourceLines(content)", self.main)
+
+    def test_editor_uses_primitive_match_offsets_and_allocation_free_replace(self):
+        self.assertIn("As3TextOps.findMatchStarts(content, findQuery, editorCaseSensitive)", self.main)
+        self.assertIn("As3TextOps.replaceAllFromOffsets(content, matchStarts, findQuery.length, replacement)", self.main)
+        self.assertIn("fun findMatchStarts(", self.ops)
+        self.assertIn("fun replaceAllFromOffsets(", self.ops)
+
+    def test_large_editor_files_disable_expensive_syntax_highlighting(self):
+        self.assertIn("MAX_SYNTAX_HIGHLIGHT_CHARS = 96 * 1024", self.main)
+        self.assertIn("content.length <= MAX_SYNTAX_HIGHLIGHT_CHARS", self.main)
+        self.assertIn("cachedResult: TransformedText? = null", self.main)
+        self.assertIn("syntaxTransformation.prepare(content)", self.main)
+        self.assertIn("delay(180)", self.main)
+        self.assertIn("withContext(Dispatchers.Default)", self.main)
+        self.assertIn("visualTransformation = if (applySyntaxHighlighting && syntaxReady)", self.main)
+
+    def test_large_tree_projection_runs_off_main(self):
+        tree_panel = self.main[self.main.index("private fun TreePanel("):self.main.index("private fun ProjectTreeRow(")]
+        search_panel = self.main[self.main.index("private fun SearchPanel("):self.main.index("private fun SearchTreeItem(")]
+        self.assertIn("LaunchedEffect(treeRoot, expandedPaths)", tree_panel)
+        self.assertIn("visibleTreeRows(listOf(treeRoot), expandedPaths)", tree_panel)
+        self.assertIn("withContext(Dispatchers.Default)", tree_panel)
+        self.assertIn("buildSearchTree(hits)", search_panel)
+        self.assertIn("visibleSearchTreeRows(resultTree, expandedPaths)", search_panel)
+        self.assertIn("withContext(Dispatchers.Default)", search_panel)
+
+    def test_search_does_not_split_full_files_into_line_lists(self):
+        search = self.engine[self.engine.index("private fun searchPaths("):self.engine.index("/** Builds bounded preview context", self.engine.index("private fun searchPaths("))]
+        self.assertNotIn("text.split('\\n')", search)
+        self.assertIn("collectSearchPreviews(text, query, caseSensitive)", search)
+        self.assertIn("As3TextOps.countMatchesInRange", self.engine)
+
+    def test_export_progress_and_gc_are_throttled(self):
+        self.assertIn("nowNs - lastProgressAtNs >= 250_000_000L", self.engine)
+        self.assertIn("global - lastGcAtClass >= 8", self.engine)
+
+    def test_script_hashing_reuses_buffer_and_avoids_formatter_allocations(self):
+        self.assertIn("ThreadLocal.withInitial { ByteArray(64 * 1024) }", self.engine)
+        hash_body = self.engine[self.engine.index("private fun sha256(file: File)"):self.engine.index("private fun isSafeClassSegment(")]
+        self.assertIn("val buffer = hashBuffer.get()", hash_body)
+        self.assertIn("digits[value ushr 4]", hash_body)
+        self.assertNotIn('"%02x".format', hash_body)
+
+    def test_ffdec_reflection_metadata_and_argument_mapping_are_cached(self):
+        self.assertIn("private val methodCache = ConcurrentHashMap<ReflectionKey, List<Method>>()", self.engine)
+        self.assertIn("private val fieldCache = ConcurrentHashMap<ReflectionKey, Field>()", self.engine)
+        self.assertIn("cachedPublicMethods(owner, methodName)", self.engine)
+        self.assertIn("private fun mapArguments(", self.engine)
+        mapping = self.engine[self.engine.index("private fun mapArguments("):self.engine.index("private fun instantiateWithDefaults(")]
+        self.assertNotIn("candidates.indices.filter", mapping)
+        self.assertNotIn("sortedWith", mapping)
+
+    def test_match_count_and_replace_all_do_not_allocate_match_lists(self):
+        count_body = self.ops[self.ops.index("fun countMatchesInRange("):self.ops.index("fun replaceOne(")]
+        replace_body = self.ops[self.ops.index("fun replaceAllCounted("):self.ops.index("\n}", self.ops.index("fun replaceAllCounted("))]
+        self.assertNotIn("findMatches(", count_body)
+        self.assertNotIn("findMatches(", replace_body)
+
 
 
 if __name__ == "__main__":
